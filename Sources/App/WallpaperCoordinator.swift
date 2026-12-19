@@ -292,55 +292,81 @@ final class WallpaperCoordinator {
             return
         }
 
-        isSyncing = true
-        statusMessage = nil
+        let previousStates = displayStates
+        var displaysNeedingRender: [(DisplayProfile, URL)] = []
+        var cachedAssignments: [String: URL] = [:]
+
         for display in currentDisplays {
-            displayStates[display.uuid] = .rendering
+            let targetURL = sourceStore.renderedURL(
+                for: source,
+                display: display,
+                cornerRadiusPoints: renderer.cornerRadiusPoints
+            )
+            if !force, FileManager.default.fileExists(atPath: targetURL.path) {
+                cachedAssignments[display.uuid] = targetURL
+            } else {
+                displaysNeedingRender.append((display, targetURL))
+            }
+        }
+
+        let didRenderAny = !displaysNeedingRender.isEmpty
+        if didRenderAny || force {
+            isSyncing = true
+            statusMessage = nil
+            for (display, _) in displaysNeedingRender {
+                displayStates[display.uuid] = .rendering
+            }
         }
 
         let store = sourceStore
         let renderer = self.renderer
-        let renderOutcomes = await Task.detached(priority: .userInitiated) {
-            await withTaskGroup(
-                of: (DisplayProfile, Result<(URL, Bool), Error>).self,
-                returning: [(DisplayProfile, Result<(URL, Bool), Error>)].self
-            ) { group in
-                for display in currentDisplays {
-                    let targetURL = store.renderedURL(
-                        for: source,
-                        display: display,
-                        cornerRadiusPoints: renderer.cornerRadiusPoints
-                    )
-                    group.addTask {
-                        if !force, FileManager.default.fileExists(atPath: targetURL.path) {
-                            return (display, .success((targetURL, false)))
-                        }
-                        do {
-                            let rendered = try renderer.render(
-                                sourceURL: source.storedURL,
-                                for: display,
-                                to: targetURL
-                            )
-                            return (display, .success((rendered.outputURL, rendered.wasUpscaled)))
-                        } catch {
-                            return (display, .failure(error))
+        let renderOutcomes: [(DisplayProfile, Result<(URL, Bool), Error>)]
+        if didRenderAny {
+            let targets = displaysNeedingRender
+            renderOutcomes = await Task.detached(priority: .userInitiated) {
+                await withTaskGroup(
+                    of: (DisplayProfile, Result<(URL, Bool), Error>).self,
+                    returning: [(DisplayProfile, Result<(URL, Bool), Error>)].self
+                ) { group in
+                    for (display, targetURL) in targets {
+                        group.addTask {
+                            do {
+                                let rendered = try renderer.render(
+                                    sourceURL: source.storedURL,
+                                    for: display,
+                                    to: targetURL
+                                )
+                                return (display, .success((rendered.outputURL, rendered.wasUpscaled)))
+                            } catch {
+                                return (display, .failure(error))
+                            }
                         }
                     }
-                }
 
-                var collected: [(DisplayProfile, Result<(URL, Bool), Error>)] = []
-                for await outcome in group {
-                    collected.append(outcome)
+                    var collected: [(DisplayProfile, Result<(URL, Bool), Error>)] = []
+                    for await outcome in group {
+                        collected.append(outcome)
+                    }
+                    return collected
                 }
-                return collected
-            }
-        }.value
+            }.value
+        } else {
+            renderOutcomes = []
+        }
 
         guard generation == syncGeneration, !Task.isCancelled else { return }
 
-        var assignments: [String: URL] = [:]
+        var assignments: [String: URL] = cachedAssignments
         var updatedStates: [String: DisplaySyncState] = [:]
         var firstError: String?
+
+        for display in currentDisplays where cachedAssignments[display.uuid] != nil {
+            if case let .applied(wasUpscaled) = previousStates[display.uuid] {
+                updatedStates[display.uuid] = .applied(wasUpscaled: wasUpscaled)
+            } else {
+                updatedStates[display.uuid] = .applied(wasUpscaled: false)
+            }
+        }
 
         for (display, outcome) in renderOutcomes {
             switch outcome {
@@ -370,9 +396,11 @@ final class WallpaperCoordinator {
                 statusMessage = "Active Space fallback: \(reason)"
             }
 
-            let activeHash = source.sha256Prefix
-            Task.detached(priority: .utility) {
-                store.pruneRenderedCache(keepingHashPrefix: activeHash)
+            if didRenderAny || applyMode != .alreadyInSync {
+                let activeHash = source.sha256Prefix
+                Task.detached(priority: .utility) {
+                    store.pruneRenderedCache(keepingHashPrefix: activeHash)
+                }
             }
         } else if let firstError {
             statusMessage = firstError

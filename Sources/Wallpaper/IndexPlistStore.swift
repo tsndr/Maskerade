@@ -55,10 +55,8 @@ struct IndexPlistStore: Sendable {
         }
 
         for (uuid, targetURL) in assignments {
-            let expected = targetURL.absoluteString
-
             guard let displayEntry = displaysDict[uuid] as? NSDictionary,
-                  Self.extractImageURLString(from: displayEntry) == expected
+                  Self.urlsMatch(Self.extractImageURLString(from: displayEntry), targetURL: targetURL)
             else {
                 return false
             }
@@ -67,7 +65,7 @@ struct IndexPlistStore: Sendable {
                 guard let space = spaceValue as? NSDictionary,
                       let spaceDisplays = space["Displays"] as? NSDictionary,
                       let spaceDisplayEntry = spaceDisplays[uuid] as? NSDictionary,
-                      Self.extractImageURLString(from: spaceDisplayEntry) == expected
+                      Self.urlsMatch(Self.extractImageURLString(from: spaceDisplayEntry), targetURL: targetURL)
                 else {
                     return false
                 }
@@ -75,7 +73,7 @@ struct IndexPlistStore: Sendable {
                 if spaceDisplays.count == 1,
                    assignments.count == 1,
                    let defaultEntry = space["Default"] as? NSDictionary,
-                   Self.extractImageURLString(from: defaultEntry) != expected
+                   !Self.urlsMatch(Self.extractImageURLString(from: defaultEntry), targetURL: targetURL)
                 {
                     return false
                 }
@@ -192,6 +190,20 @@ struct IndexPlistStore: Sendable {
             entry = try deepMutableCopy(of: template)
             container[key] = entry
         }
+
+        // macOS WallpaperAgent ignores and strips "Desktop" unless "Type" is "individual".
+        // Convert "linked" entries to "individual" while preserving the linked Idle/lock-screen payload.
+        if entry["Idle"] == nil {
+            if let linked = entry["Linked"] as? NSDictionary {
+                entry["Idle"] = try deepMutableCopy(of: linked)
+            } else if let templateIdle = template["Idle"] as? NSDictionary {
+                entry["Idle"] = try deepMutableCopy(of: templateIdle)
+            } else if let templateLinked = template["Linked"] as? NSDictionary {
+                entry["Idle"] = try deepMutableCopy(of: templateLinked)
+            }
+        }
+        entry.removeObject(forKey: "Linked")
+        entry["Type"] = "individual"
         entry["Desktop"] = desktop
     }
 
@@ -249,6 +261,10 @@ struct IndexPlistStore: Sendable {
     }
 
     static func extractImageURLString(from entry: NSDictionary) -> String? {
+        if let type = entry["Type"] as? String, type != "individual" {
+            return nil
+        }
+
         guard let desktop = entry["Desktop"] as? NSDictionary,
               let content = desktop["Content"] as? NSDictionary,
               let choices = content["Choices"] as? [NSDictionary],
@@ -274,5 +290,17 @@ struct IndexPlistStore: Sendable {
         }
 
         return relative
+    }
+
+    private static func urlsMatch(_ extractedURLString: String?, targetURL: URL) -> Bool {
+        guard let extractedURLString else { return false }
+        if extractedURLString == targetURL.absoluteString {
+            return true
+        }
+        guard let extractedURL = URL(string: extractedURLString) else {
+            return false
+        }
+        return extractedURL.resolvingSymlinksInPath().standardizedFileURL
+            == targetURL.resolvingSymlinksInPath().standardizedFileURL
     }
 }

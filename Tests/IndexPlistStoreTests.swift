@@ -87,6 +87,94 @@ final class IndexPlistStoreTests: XCTestCase {
         XCTAssertEqual(forcedOutcome, .updated)
     }
 
+    func testApplyConvertsLinkedEntriesToIndividualPreservingIdleAndStaysInSync() throws {
+        let idleURL = URL(fileURLWithPath: "/Users/test/Pictures/lockscreen.jpg")
+        let linkedEntry = try makeLinkedEntry(url: idleURL)
+        var linkedWithStaleDesktop = linkedEntry
+        linkedWithStaleDesktop["Desktop"] = try makeDesktopPayload(
+            url: URL(fileURLWithPath: "/tmp/internal_masked.png")
+        )
+
+        let rootFixture: [String: Any] = [
+            "SystemDefault": linkedEntry,
+            "Displays": [
+                "UUID-INTERNAL": linkedEntry,
+            ],
+            "Spaces": [
+                "SPACE-LINKED": [
+                    "Default": linkedEntry,
+                    "Displays": [
+                        "UUID-INTERNAL": linkedEntry,
+                        "UUID-EXTERNAL": linkedEntry,
+                    ],
+                ],
+                "SPACE-STALE-DESKTOP": [
+                    "Default": linkedEntry,
+                    "Displays": [
+                        "UUID-INTERNAL": linkedWithStaleDesktop,
+                        "UUID-EXTERNAL": linkedEntry,
+                    ],
+                ],
+            ],
+        ]
+        let fixtureData = try PropertyListSerialization.data(
+            fromPropertyList: rootFixture,
+            format: .binary,
+            options: 0
+        )
+        try fixtureData.write(to: plistURL)
+
+        let store = IndexPlistStore(plistURL: plistURL)
+        let assignments: [String: URL] = [
+            "UUID-INTERNAL": URL(fileURLWithPath: "/tmp/internal_masked.png"),
+        ]
+
+        // Linked entries (even one carrying a stale Desktop key) must NOT be considered in sync.
+        XCTAssertFalse(try store.isInSync(assignments: assignments))
+
+        let outcome = try store.apply(assignments: assignments, force: false)
+        XCTAssertEqual(outcome, .updated)
+
+        let root = try readRawPlist()
+
+        // SystemDefault must remain untouched.
+        let systemDefault = try XCTUnwrap(root["SystemDefault"] as? NSDictionary)
+        XCTAssertEqual(systemDefault["Type"] as? String, "linked")
+        XCTAssertNotNil(systemDefault["Linked"])
+
+        // Displays and every Space entry for UUID-INTERNAL must be converted to "individual"
+        // with "Linked" removed and "Idle" preserved from the previous linked payload.
+        let displays = try XCTUnwrap(root["Displays"] as? NSDictionary)
+        let displayEntry = try XCTUnwrap(displays["UUID-INTERNAL"] as? NSDictionary)
+        XCTAssertEqual(displayEntry["Type"] as? String, "individual")
+        XCTAssertNil(displayEntry["Linked"])
+        XCTAssertEqual(
+            IndexPlistStore.extractImageURLString(from: displayEntry),
+            assignments["UUID-INTERNAL"]?.absoluteString
+        )
+        let displayIdle = try XCTUnwrap(displayEntry["Idle"] as? NSDictionary)
+        XCTAssertEqual(extractURL(fromSection: displayIdle), idleURL.absoluteString)
+
+        let spaces = try XCTUnwrap(root["Spaces"] as? NSDictionary)
+        for spaceKey in ["SPACE-LINKED", "SPACE-STALE-DESKTOP"] {
+            let space = try XCTUnwrap(spaces[spaceKey] as? NSDictionary)
+            let spaceDisplays = try XCTUnwrap(space["Displays"] as? NSDictionary)
+            let entry = try XCTUnwrap(spaceDisplays["UUID-INTERNAL"] as? NSDictionary)
+            XCTAssertEqual(entry["Type"] as? String, "individual")
+            XCTAssertNil(entry["Linked"])
+            XCTAssertEqual(
+                IndexPlistStore.extractImageURLString(from: entry),
+                assignments["UUID-INTERNAL"]?.absoluteString
+            )
+            let idle = try XCTUnwrap(entry["Idle"] as? NSDictionary)
+            XCTAssertEqual(extractURL(fromSection: idle), idleURL.absoluteString)
+        }
+
+        // Subsequent checks must be a clean no-op.
+        XCTAssertTrue(try store.isInSync(assignments: assignments))
+        XCTAssertEqual(try store.apply(assignments: assignments, force: false), .alreadyInSync)
+    }
+
     func testInvalidSchemaThrowsErrorForFallback() throws {
         let badData = try PropertyListSerialization.data(
             fromPropertyList: ["Unexpected": true],
@@ -136,6 +224,20 @@ final class IndexPlistStoreTests: XCTestCase {
     }
 
     private func makeEntry(url: URL) throws -> [String: Any] {
+        [
+            "Type": "individual",
+            "Desktop": try makeDesktopPayload(url: url),
+        ]
+    }
+
+    private func makeLinkedEntry(url: URL) throws -> [String: Any] {
+        [
+            "Type": "linked",
+            "Linked": try makeDesktopPayload(url: url),
+        ]
+    }
+
+    private func makeDesktopPayload(url: URL) throws -> [String: Any] {
         let config = try PropertyListSerialization.data(
             fromPropertyList: [
                 "type": "imageFile",
@@ -145,20 +247,38 @@ final class IndexPlistStoreTests: XCTestCase {
             options: 0
         )
         return [
-            "Desktop": [
-                "LastSet": Date(),
-                "LastUse": Date(),
-                "Content": [
-                    "Choices": [[
-                        "Configuration": config,
-                        "Files": [Any](),
-                        "Provider": IndexPlistStore.imageProviderID,
-                    ]],
-                    "EncodedOptionValues": "$null",
-                    "Shuffle": "$null",
-                ],
+            "LastSet": Date(),
+            "LastUse": Date(),
+            "Content": [
+                "Choices": [[
+                    "Configuration": config,
+                    "Files": [Any](),
+                    "Provider": IndexPlistStore.imageProviderID,
+                ]],
+                "EncodedOptionValues": "$null",
+                "Shuffle": "$null",
             ],
         ]
+    }
+
+    private func extractURL(fromSection section: NSDictionary) -> String? {
+        guard let content = section["Content"] as? NSDictionary,
+              let choices = content["Choices"] as? [NSDictionary],
+              let configData = choices.first?["Configuration"] as? Data
+        else {
+            return nil
+        }
+        var format = PropertyListSerialization.PropertyListFormat.binary
+        guard let config = try? PropertyListSerialization.propertyList(
+            from: configData,
+            options: [],
+            format: &format
+        ) as? [String: Any],
+            let urlDict = config["url"] as? [String: Any]
+        else {
+            return nil
+        }
+        return urlDict["relative"] as? String
     }
 
     private func readRawPlist() throws -> NSDictionary {

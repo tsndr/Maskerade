@@ -65,8 +65,13 @@ struct WallpaperApplier: Sendable {
 
         for (uuid, targetURL) in assignments {
             guard let screen = inspector.screen(for: uuid) else { continue }
-            let currentURL = workspace.desktopImageURL(for: screen)?.standardizedFileURL
-            if currentURL != targetURL.standardizedFileURL {
+            let currentURL = workspace.desktopImageURL(for: screen)?
+                .resolvingSymlinksInPath()
+                .standardizedFileURL
+            let expectedURL = targetURL
+                .resolvingSymlinksInPath()
+                .standardizedFileURL
+            if currentURL != expectedURL {
                 applyToScreen(targetURL, screen: screen)
             }
         }
