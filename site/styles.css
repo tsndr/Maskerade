@@ -578,6 +578,16 @@ button {
   align-items: center;
   justify-content: center;
   cursor: ew-resize;
+  outline: none;
+}
+
+.compare-slider:focus,
+.compare-slider:focus-visible {
+  outline: none;
+}
+
+.compare-slider:focus-visible .compare-knob {
+  box-shadow: 0 0 0 3px rgba(10, 132, 255, 0.75), 0 8px 20px rgba(0, 0, 0, 0.45);
 }
 
 .compare-line {

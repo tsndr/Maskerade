@@ -105,7 +105,6 @@ function initBeforeAfterSlider() {
       frame.setPointerCapture(event.pointerId);
     }
     updateFromClientX(event.clientX);
-    slider.focus({ preventScroll: true });
   });
 
   frame.addEventListener("pointermove", (event) => {
