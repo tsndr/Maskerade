@@ -40,19 +40,15 @@ Delete the temporary `.p12` file from disk once saved to GitHub Secrets.
 
 ### Standard tag release
 
-1. Update `MARKETING_VERSION` in `project.yml` (for example, `"1.1.0"`).
-2. Commit the version bump on `main`.
-3. Create and push an annotated `vX.Y.Z` tag to the `github` remote:
+Create and push an annotated `vX.Y.Z` tag to the `github` remote (the tag is the single source of truth for the release version and is stamped into `Info.plist` at build time):
 
 ```sh
-git commit -am "Bump version to 1.1.0"
 git tag -a v1.1.0 -m "Release v1.1.0"
-git push github main v1.1.0
+git push github v1.1.0
 ```
 
 The `Release` workflow (`.github/workflows/release.yml`) automatically:
 
-- Verifies the tag matches `MARKETING_VERSION` in `project.yml`.
 - Runs unit tests (`make test`) and pipeline contract tests (`./scripts/test-release-pipeline.sh`).
 - Builds a universal (`arm64` + `x86_64`) Release app with Hardened Runtime, signs it with Developer ID, packages `Maskerade-X.Y.Z.dmg`, signs and notarizes the DMG, staples the ticket, and verifies Gatekeeper assessment (`spctl`).
 - Renders and syntax-checks `maskerade.rb`.

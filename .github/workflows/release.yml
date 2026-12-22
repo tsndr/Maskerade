@@ -51,7 +51,6 @@ jobs:
           if [[ "$EVENT_NAME" == "push" ]]; then
             VERSION="${REF_NAME#v}"
             IS_DRY_RUN="false"
-            IS_TAG_PUSH="true"
           else
             if [[ -n "$INPUT_VERSION" ]]; then
               VERSION="${INPUT_VERSION#v}"
@@ -64,7 +63,6 @@ jobs:
             else
               IS_DRY_RUN="true"
             fi
-            IS_TAG_PUSH="false"
           fi
 
           if ! (LC_ALL=C; [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]); then
@@ -76,10 +74,9 @@ jobs:
             echo "version=${VERSION}"
             echo "build_number=${RUN_NUMBER}"
             echo "dry_run=${IS_DRY_RUN}"
-            echo "is_tag_push=${IS_TAG_PUSH}"
           } >> "$GITHUB_OUTPUT"
 
-          echo "Resolved release: version=${VERSION} build_number=${RUN_NUMBER} dry_run=${IS_DRY_RUN} is_tag_push=${IS_TAG_PUSH}"
+          echo "Resolved release: version=${VERSION} build_number=${RUN_NUMBER} dry_run=${IS_DRY_RUN}"
 
       - name: Configure environment and tools
         run: |
@@ -201,7 +198,6 @@ jobs:
           VERSION: ${{ steps.meta.outputs.version }}
           BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
           IS_DRY_RUN: ${{ steps.meta.outputs.dry_run }}
-          IS_TAG_PUSH: ${{ steps.meta.outputs.is_tag_push }}
           ADHOC_FALLBACK: ${{ steps.signing.outputs.adhoc_fallback }}
           DEVELOPER_ID_APPLICATION: ${{ steps.signing.outputs.adhoc_fallback != 'true' && secrets.DEVELOPER_ID_APPLICATION || '' }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
@@ -216,10 +212,6 @@ jobs:
             --build-number "$BUILD_NUMBER"
             --skip-tests
           )
-
-          if [[ "$IS_TAG_PUSH" == "true" ]]; then
-            ARGS+=(--verify-project-version)
-          fi
 
           if [[ "$IS_DRY_RUN" == "true" && "$ADHOC_FALLBACK" == "true" ]]; then
             ARGS+=(--allow-adhoc --skip-notarize)
