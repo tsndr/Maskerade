@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/macOS-27.3%2B-000000?style=flat-square&logo=apple&logoColor=white" alt="macOS 27.3+">
+  <img src="https://img.shields.io/badge/macOS-26.0%2B-000000?style=flat-square&logo=apple&logoColor=white" alt="macOS 26.0+">
   <img src="https://img.shields.io/badge/Swift-6.0-F05138?style=flat-square&logo=swift&logoColor=white" alt="Swift 6.0">
   <img src="https://img.shields.io/badge/UI-SwiftUI-0A84FF?style=flat-square&logo=swift&logoColor=white" alt="SwiftUI">
 </p>
@@ -55,9 +55,27 @@ If you like masking your macOS wallpapers with a pure-black menu bar strip and r
 
 ## Requirements
 
-- **macOS 27.3+**
-- **Xcode 27.3+**
+- **macOS 26.0+**
+- **Xcode 26.0+**
 - **[XcodeGen](https://github.com/yonaskolb/XcodeGen)** (`brew install xcodegen`)
+
+---
+
+## Install
+
+### Homebrew
+
+Once published to `homebrew/cask`:
+
+```sh
+brew install --cask maskerade
+```
+
+### Direct Download
+
+Download `Maskerade-<version>.dmg` from [GitHub Releases](https://github.com/tsndr/Maskerade/releases), open the disk image, and drag **Maskerade.app** into `/Applications`.
+
+Maintainers cutting signed and notarized releases should see [docs/RELEASING.md](docs/RELEASING.md).
 
 ---
 
@@ -72,15 +90,17 @@ Run `make` with no arguments to see all available commands:
 
 ```text
 Available commands:
-  help         List available commands
-  project      Generate Maskerade.xcodeproj with XcodeGen
-  build        Build Debug configuration
-  release      Build Release configuration
-  test         Run unit tests
-  run          Build Debug and launch Maskerade.app
-  install      Build Release and install to /Applications
-  uninstall    Remove Maskerade.app from /Applications
-  clean        Remove build artifacts and generated Xcode project
+  help           List available commands
+  project        Generate Maskerade.xcodeproj with XcodeGen
+  build          Build Debug configuration
+  release        Build Release configuration
+  package        Build local ad-hoc universal DMG
+  test           Run unit tests
+  test-release   Run release pipeline tests
+  run            Build Debug and launch Maskerade.app
+  install        Build Release and install to /Applications
+  uninstall      Remove Maskerade.app from /Applications
+  clean          Remove build artifacts and generated Xcode project
 ```
 
 To open in Xcode directly:
@@ -111,7 +131,7 @@ open Maskerade.xcodeproj
 ├── Makefile
 ├── project.yml
 ├── Resources/
-│   ├── AppIcon.icon/             # Layered macOS 27 Liquid Glass icon bundle
+│   ├── AppIcon.icon/             # Layered macOS 26+ Liquid Glass icon bundle
 │   ├── Assets.xcassets/
 │   ├── Info.plist
 │   └── Maskerade.entitlements
