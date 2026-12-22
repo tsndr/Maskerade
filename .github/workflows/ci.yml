@@ -17,13 +17,23 @@ concurrency:
 
 jobs:
   test-and-package:
-    runs-on: macos-26
+    runs-on: ${{ (github.event_name == 'push' && github.repository == 'tsndr/Maskerade' && fromJSON('["self-hosted", "macOS", "ARM64"]')) || 'macos-26' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install XcodeGen
-        run: brew install xcodegen
+      - name: Configure environment and tools
+        run: |
+          set -euo pipefail
+          for dir in /usr/local/bin /opt/homebrew/bin; do
+            if [[ -d "$dir" ]]; then
+              echo "$dir" >> "$GITHUB_PATH"
+              export PATH="${dir}:${PATH}"
+            fi
+          done
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
+          fi
 
       - name: Run unit tests
         run: make test

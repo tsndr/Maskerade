@@ -338,7 +338,7 @@ run_packaging_smoke_test() {
   local pkg_log="${TMP_DIR}/release.log"
   local rc=0
 
-  "$RELEASE_SCRIPT" \
+  env -u DEVELOPER_ID_APPLICATION "$RELEASE_SCRIPT" \
     --version "9.9.9" \
     --build-number "42" \
     --output-dir "$pkg_out" \
@@ -479,8 +479,32 @@ run_packaging_smoke_test() {
   fi
 }
 
+run_workflow_contract_tests() {
+  printf '\n== GitHub Actions workflow contract tests ==\n'
+
+  local ci_yml="${ROOT_DIR}/.github/workflows/ci.yml"
+  local release_yml="${ROOT_DIR}/.github/workflows/release.yml"
+
+  assert_succeeds "ci.yml is valid YAML" ruby -ryaml -e 'YAML.load_file(ARGV[0])' "$ci_yml"
+  assert_succeeds "release.yml is valid YAML" ruby -ryaml -e 'YAML.load_file(ARGV[0])' "$release_yml"
+
+  assert_file_fixed "ci.yml gates self-hosted runner on push events" "$ci_yml" "github.event_name == 'push'"
+  assert_file_fixed "ci.yml scopes self-hosted runner to tsndr/Maskerade" "$ci_yml" "github.repository == 'tsndr/Maskerade'"
+  assert_file_fixed "ci.yml targets self-hosted macOS ARM64 runner" "$ci_yml" '["self-hosted", "macOS", "ARM64"]'
+  assert_file_fixed "ci.yml falls back to GitHub-hosted macos-26 for PRs" "$ci_yml" "|| 'macos-26'"
+
+  assert_file_fixed "release.yml targets self-hosted macOS ARM64 runner" "$release_yml" "runs-on: [self-hosted, macOS, ARM64]"
+  assert_file_fixed "release.yml passes HOMEBREW_GIT_NAME for cask bump" "$release_yml" "HOMEBREW_GIT_NAME:"
+  if grep -Fq "git config --global" "$release_yml"; then
+    fail "release.yml does not mutate global git config" "found 'git config --global' in release.yml"
+  else
+    pass "release.yml does not mutate global git config"
+  fi
+}
+
 run_render_cask_tests
 run_release_guard_tests
+run_workflow_contract_tests
 
 if [[ "$WITH_PACKAGING" -eq 1 ]]; then
   run_packaging_smoke_test
