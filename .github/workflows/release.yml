@@ -90,6 +90,22 @@ jobs:
               export PATH="${dir}:${PATH}"
             fi
           done
+          if [[ -z "${DEVELOPER_DIR:-}" ]]; then
+            ACTIVE_DEV_DIR="$(xcode-select -p 2>/dev/null || true)"
+            if [[ ! -x "${ACTIVE_DEV_DIR}/usr/bin/xcodebuild" ]]; then
+              if [[ -d "/Applications/Xcode.app/Contents/Developer" ]]; then
+                echo "DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer" >> "$GITHUB_ENV"
+              else
+                XCODE_APP="$(find /Applications -maxdepth 1 -name 'Xcode*.app' -type d | sort -V | tail -n 1)"
+                if [[ -n "$XCODE_APP" && -d "${XCODE_APP}/Contents/Developer" ]]; then
+                  echo "DEVELOPER_DIR=${XCODE_APP}/Contents/Developer" >> "$GITHUB_ENV"
+                else
+                  echo "::error::Xcode is not selected (active: '${ACTIVE_DEV_DIR}') and no /Applications/Xcode*.app was found."
+                  exit 1
+                fi
+              fi
+            fi
+          fi
           if ! command -v xcodegen >/dev/null 2>&1; then
             HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
           fi
