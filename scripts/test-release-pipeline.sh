@@ -460,6 +460,14 @@ run_packaging_smoke_test() {
   if [[ -d "$mounted_app" ]]; then
     assert_succeeds "codesign --verify --deep --strict passes on mounted app" \
       codesign --verify --deep --strict "$mounted_app"
+
+    local mounted_entitlements=""
+    mounted_entitlements="$(codesign -d --entitlements - --xml "$mounted_app" 2>/dev/null || true)"
+    if printf '%s' "$mounted_entitlements" | grep -Fq "com.apple.security.get-task-allow"; then
+      fail "mounted app omits com.apple.security.get-task-allow entitlement" "found com.apple.security.get-task-allow"
+    else
+      pass "mounted app omits com.apple.security.get-task-allow entitlement"
+    fi
   fi
 
   hdiutil detach "$MOUNT_DIR" -quiet || hdiutil detach -force "$MOUNT_DIR" -quiet

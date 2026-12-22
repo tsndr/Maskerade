@@ -186,6 +186,7 @@ require_cmd shasum
 if [[ "$SIGNING_MODE" == "developer-id" && "$SKIP_NOTARIZE" -ne 1 ]]; then
   require_cmd xcrun
   require_cmd spctl
+  require_cmd ruby
 fi
 
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/maskerade-release.XXXXXX")"
@@ -227,6 +228,7 @@ BUILD_ARGS=(
   "MARKETING_VERSION=${VERSION}"
   "CURRENT_PROJECT_VERSION=${BUILD_NUMBER}"
   "CODE_SIGN_STYLE=Manual"
+  "CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO"
 )
 
 if [[ "$SIGNING_MODE" == "developer-id" ]]; then
@@ -269,6 +271,11 @@ ACTUAL_BUILD="$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP_PLIST"
 
 codesign --verify --deep --strict --verbose=2 "$APP_PATH"
 
+APP_ENTITLEMENTS="$(codesign -d --entitlements - --xml "$APP_PATH" 2>/dev/null || true)"
+if printf '%s' "$APP_ENTITLEMENTS" | grep -Fq "com.apple.security.get-task-allow"; then
+  die "release app contains disallowed entitlement com.apple.security.get-task-allow"
+fi
+
 echo "==> Creating DMG"
 mkdir -p "$STAGING_DIR" "$OUTPUT_DIR"
 OUTPUT_DIR="$(cd "$OUTPUT_DIR" && pwd)"
@@ -293,18 +300,35 @@ if [[ "$SIGNING_MODE" == "developer-id" ]]; then
 
   if [[ "$SKIP_NOTARIZE" -ne 1 ]]; then
     echo "==> Submitting DMG for notarization (${NOTARY_AUTH_MODE})"
+    NOTARY_ARGS=(submit "$DMG_PATH" --wait --output-format json)
+    NOTARY_AUTH_ARGS=()
     if [[ "$NOTARY_AUTH_MODE" == "api-key" ]]; then
-      xcrun notarytool submit "$DMG_PATH" \
-        --key "$API_KEY_PATH" \
-        --key-id "$APP_STORE_CONNECT_API_KEY_ID" \
-        --issuer "$APP_STORE_CONNECT_API_ISSUER_ID" \
-        --wait
+      NOTARY_AUTH_ARGS=(
+        --key "$API_KEY_PATH"
+        --key-id "$APP_STORE_CONNECT_API_KEY_ID"
+        --issuer "$APP_STORE_CONNECT_API_ISSUER_ID"
+      )
     else
-      xcrun notarytool submit "$DMG_PATH" \
-        --apple-id "$APPLE_ID" \
-        --password "$APPLE_APP_PASSWORD" \
-        --team-id "$APPLE_TEAM_ID" \
-        --wait
+      NOTARY_AUTH_ARGS=(
+        --apple-id "$APPLE_ID"
+        --password "$APPLE_APP_PASSWORD"
+        --team-id "$APPLE_TEAM_ID"
+      )
+    fi
+
+    NOTARY_RESULT_JSON="${WORK_DIR}/notary-result.json"
+    xcrun notarytool "${NOTARY_ARGS[@]}" "${NOTARY_AUTH_ARGS[@]}" > "$NOTARY_RESULT_JSON"
+    cat "$NOTARY_RESULT_JSON"
+
+    NOTARY_STATUS="$(ruby -rjson -e 'puts JSON.parse(File.read(ARGV[0]))["status"].to_s' "$NOTARY_RESULT_JSON")"
+    NOTARY_ID="$(ruby -rjson -e 'puts JSON.parse(File.read(ARGV[0]))["id"].to_s' "$NOTARY_RESULT_JSON")"
+
+    if [[ "$NOTARY_STATUS" != "Accepted" ]]; then
+      if [[ -n "$NOTARY_ID" ]]; then
+        echo "==> Fetching notarization log for submission ${NOTARY_ID}" >&2
+        xcrun notarytool log "$NOTARY_ID" "${NOTARY_AUTH_ARGS[@]}" >&2 || true
+      fi
+      die "notarization failed with status '${NOTARY_STATUS}' (submission id: ${NOTARY_ID:-unknown})"
     fi
 
     echo "==> Stapling and assessing DMG"
