@@ -1171,12 +1171,6 @@ button {
 }
 
 /* Install */
-.install-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 18px;
-}
-
 .install-card {
   display: flex;
   flex-direction: column;
@@ -1221,11 +1215,6 @@ button {
 .badge-green {
   background: var(--badge-green-bg);
   color: var(--badge-green-fg);
-}
-
-.badge-subtle {
-  background: var(--bg-subtle);
-  color: var(--text-secondary);
 }
 
 .install-actions {
@@ -1431,8 +1420,7 @@ button {
   }
 
   .feature-grid,
-  .pipeline-grid,
-  .install-grid {
+  .pipeline-grid {
     grid-template-columns: minmax(0, 1fr);
   }
 }

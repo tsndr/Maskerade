@@ -64,16 +64,6 @@ If you like masking your macOS wallpapers with a pure-black menu bar strip and r
 
 ## Install
 
-### Homebrew
-
-Once published to `homebrew/cask`:
-
-```sh
-brew install --cask maskerade
-```
-
-### Direct Download
-
 Download `Maskerade-<version>.dmg` from [GitHub Releases](https://github.com/tsndr/Maskerade/releases), open the disk image, and drag **Maskerade.app** into `/Applications`.
 
 Maintainers cutting signed and notarized releases should see [docs/RELEASING.md](docs/RELEASING.md).
