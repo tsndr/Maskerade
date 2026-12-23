@@ -26,11 +26,12 @@ You can expect an initial acknowledgment within 7 days. Once confirmed, a fix wi
 
 ## Security Model & Transparency
 
-Maskerade is designed to stay local, minimal, and auditable:
+Maskerade is designed to stay minimal, verifiable, and auditable:
 
-- **Offline by design:** Maskerade makes no network requests and collects no analytics or telemetry.
-- **Zero third-party dependencies:** The app is built entirely with native Apple frameworks in Swift 6.
-- **Hardened, signed, and notarized releases:** Official GitHub Release DMGs are built with Hardened Runtime, signed with a Developer ID Application certificate, notarized by Apple, and published alongside `.dmg.sha256` checksum files.
+- **Minimal, read-only network access:** Maskerade collects no analytics or telemetry. Its only network requests are automatic update checks against `github.com/tsndr/Maskerade` (`releases/latest/download/update.json` and signed release DMGs) on launch, once per day in the background, and at most once per hour when the popover is opened.
+- **Zero third-party dependencies:** The app is built entirely with native Apple frameworks in Swift 6 (`Foundation`, `CryptoKit`, `Security`, `AppKit`, `SwiftUI`, `CoreGraphics`, `ImageIO`, `ServiceManagement`).
+- **Cryptographically verified updates:** Before installing an update, Maskerade validates the manifest URL against `github.com/tsndr/Maskerade`, verifies the DMG's SHA-256 digest with `CryptoKit`, checks the extracted app bundle's Developer ID code signature, Hardened Runtime, and matching Apple Developer Team ID via `Security.framework`, verifies Apple notarization via `spctl`, and blocks version downgrades.
+- **Hardened, signed, and notarized releases:** Official GitHub Release DMGs are built with Hardened Runtime, signed with a Developer ID Application certificate, notarized by Apple, and published alongside `.dmg.sha256` checksum files and `update.json`.
 - **Why Maskerade is non-sandboxed:** Updating wallpapers across all virtual desktops (Spaces) requires reading and atomically updating `~/Library/Application Support/com.apple.wallpaper/Store/Index.plist` (after saving a one-time backup to `~/Library/Application Support/Maskerade/Backups/Index.plist.bak`), clearing `WallpaperAgent`'s cache, and restarting the current user's `WallpaperAgent` process. Maskerade never requests root privileges and falls back to `NSWorkspace.setDesktopImageURL` if direct plist access is unavailable.
 
 ## Verifying Downloads

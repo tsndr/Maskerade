@@ -60,9 +60,9 @@ The `Release` workflow (`.github/workflows/release.yml`) automatically:
 
 - Runs unit tests (`make test`) and pipeline contract tests (`./scripts/test-release-pipeline.sh`).
 - Builds a universal (`arm64` + `x86_64`) Release app with Hardened Runtime, signs it with Developer ID, packages `Maskerade-X.Y.Z.dmg`, signs and notarizes the DMG, staples the ticket, and verifies Gatekeeper assessment (`spctl`).
-- Renders and syntax-checks `maskerade.rb`.
-- Uploads `Maskerade-X.Y.Z.dmg`, `Maskerade-X.Y.Z.dmg.sha256`, and `maskerade.rb` as workflow artifacts.
-- Publishes the GitHub Release `vX.Y.Z` with generated release notes and attached DMG + SHA-256 checksum.
+- Generates `update.json` (used by the built-in auto-updater via `releases/latest/download/update.json`) and renders/syntax-checks `maskerade.rb`.
+- Uploads `Maskerade-X.Y.Z.dmg`, `Maskerade-X.Y.Z.dmg.sha256`, `update.json`, and `maskerade.rb` as workflow artifacts.
+- Publishes the GitHub Release `vX.Y.Z` with generated release notes and attached DMG, SHA-256 checksum, and `update.json`.
 - Runs `bump-homebrew-cask` if `HOMEBREW_GITHUB_API_TOKEN` is set and the cask already exists in `Homebrew/homebrew-cask`.
 
 ### Manual dry run (`workflow_dispatch`)

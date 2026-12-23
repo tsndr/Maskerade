@@ -4,6 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 RENDER_CASK="${ROOT_DIR}/scripts/render-cask.sh"
+MANIFEST_GENERATOR="${ROOT_DIR}/scripts/generate-update-manifest.sh"
 RELEASE_SCRIPT="${ROOT_DIR}/scripts/release.sh"
 BG_GENERATOR="${ROOT_DIR}/scripts/generate-dmg-background.swift"
 DSSTORE_GENERATOR="${ROOT_DIR}/scripts/generate-dmg-dsstore.swift"
@@ -371,6 +372,7 @@ run_render_cask_tests() {
   assert_file_fixed "sha256 stanza matches input" "$cask_plain" "sha256 \"${valid_sha}\""
   assert_file_regex "GitHub release DMG URL stanza present" "$cask_plain" \
     '^[[:space:]]*url[[:space:]]+"https://github\.com/[^/]+/[Mm]askerade/releases/download/v(#\{version\}|1\.2\.3)/Maskerade-(#\{version\}|1\.2\.3)\.dmg"([[:space:]]*$|,)'
+  assert_file_fixed "auto_updates true stanza present" "$cask_plain" 'auto_updates true'
   assert_file_regex "depends_on macos: :tahoe stanza present" "$cask_plain" \
     '^[[:space:]]*depends_on[[:space:]]+macos:[[:space:]]+(">= :tahoe"|:tahoe)[[:space:]]*$'
   assert_file_fixed 'app "Maskerade.app" stanza present' "$cask_plain" 'app "Maskerade.app"'
@@ -388,6 +390,11 @@ run_render_cask_tests() {
     pass "zap trash: defines ~/Library paths"
   else
     fail "zap trash: defines ~/Library paths" "no ~/Library paths found in zap stanza"
+  fi
+  if printf '%s\n' "$zap_block" | grep -Fq '"~/Library/Caches/dev.tsndr.maskerade"'; then
+    pass "zap trash: includes Caches path"
+  else
+    fail "zap trash: includes Caches path" "missing ~/Library/Caches/dev.tsndr.maskerade"
   fi
 
   local desc_line=""
@@ -460,6 +467,10 @@ run_release_guard_tests() {
   local project_version=""
   project_version="$(read_project_version)"
   assert_eq "project.yml uses static dev placeholder MARKETING_VERSION=0.0.0" "$project_version" "0.0.0"
+  assert_file_fixed "project.yml disables auto-updates by default for local builds" "$PROJECT_YML" 'MASKERADE_AUTO_UPDATE_ENABLED: "NO"'
+  assert_file_fixed "Makefile disables auto-updates for make release / make install" "${ROOT_DIR}/Makefile" 'MASKERADE_AUTO_UPDATE_ENABLED=NO'
+  assert_file_fixed "release.sh enables auto-updates for Developer ID releases" "$RELEASE_SCRIPT" 'MASKERADE_AUTO_UPDATE_ENABLED=YES'
+  assert_file_fixed "release.sh disables auto-updates for ad-hoc packages" "$RELEASE_SCRIPT" 'MASKERADE_AUTO_UPDATE_ENABLED=NO'
 
   assert_fails "rejects --keychain without a value" \
     "$RELEASE_SCRIPT" --version "1.0.0" --build-number 1 --keychain
@@ -686,15 +697,35 @@ run_packaging_smoke_test() {
     local env_version=""
     local env_build=""
     local env_sha=""
+    local env_manifest=""
     env_version="$(bash -c 'set -euo pipefail; source "$1"; printf "%s" "${VERSION:-}"' _ "$release_env" 2>/dev/null || true)"
     env_build="$(bash -c 'set -euo pipefail; source "$1"; printf "%s" "${BUILD_NUMBER:-}"' _ "$release_env" 2>/dev/null || true)"
     env_sha="$(bash -c 'set -euo pipefail; source "$1"; printf "%s" "${SHA256:-}"' _ "$release_env" 2>/dev/null || true)"
+    env_manifest="$(bash -c 'set -euo pipefail; source "$1"; printf "%s" "${MANIFEST_PATH:-}"' _ "$release_env" 2>/dev/null || true)"
 
+    local canonical_pkg_out=""
+    canonical_pkg_out="$(cd "$pkg_out" && pwd)"
     assert_eq "release.env exports VERSION=9.9.9" "$env_version" "9.9.9"
     assert_eq "release.env exports BUILD_NUMBER=42" "$env_build" "42"
     assert_eq "release.env exports SHA256 matching DMG" "$env_sha" "$actual_sha"
+    assert_eq "release.env exports MANIFEST_PATH" "$env_manifest" "${canonical_pkg_out}/update.json"
   else
     fail "release.env exists" "missing: ${release_env}"
+  fi
+
+  local manifest_file="${pkg_out}/update.json"
+  if [[ -f "$manifest_file" && -s "$manifest_file" ]]; then
+    pass "update.json exists and is non-empty"
+    assert_succeeds "update.json is valid JSON matching 9.9.9 / build 42 / DMG sha256" ruby -rjson -e '
+      doc = JSON.parse(File.read(ARGV[0]))
+      abort "version mismatch" unless doc["version"] == "9.9.9"
+      abort "build mismatch" unless doc["build"] == 42
+      abort "sha256 mismatch" unless doc["sha256"] == ARGV[1]
+      abort "dmgURL mismatch" unless doc["dmgURL"] == "https://github.com/tsndr/Maskerade/releases/download/v9.9.9/Maskerade-9.9.9.dmg"
+      abort "releaseNotesURL mismatch" unless doc["releaseNotesURL"] == "https://github.com/tsndr/Maskerade/releases/tag/v9.9.9"
+    ' "$manifest_file" "$actual_sha"
+  else
+    fail "update.json exists and is non-empty" "missing or empty: ${manifest_file}"
   fi
 
   MOUNT_DIR="${TMP_DIR}/dmg-mount"
@@ -769,10 +800,13 @@ run_packaging_smoke_test() {
   if [[ -f "$mounted_plist" ]]; then
     local short_ver=""
     local build_ver=""
+    local auto_update_flag=""
     short_ver="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$mounted_plist" 2>/dev/null || true)"
     build_ver="$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$mounted_plist" 2>/dev/null || true)"
+    auto_update_flag="$(/usr/libexec/PlistBuddy -c "Print :MaskeradeAutoUpdateEnabled" "$mounted_plist" 2>/dev/null || true)"
     assert_eq "mounted Info.plist CFBundleShortVersionString == 9.9.9" "$short_ver" "9.9.9"
     assert_eq "mounted Info.plist CFBundleVersion == 42" "$build_ver" "42"
+    assert_eq "mounted ad-hoc Info.plist MaskeradeAutoUpdateEnabled == NO" "$auto_update_flag" "NO"
   else
     fail "mounted Info.plist exists" "missing: ${mounted_plist}"
   fi
@@ -878,6 +912,8 @@ run_workflow_contract_tests() {
   else
     pass "release.yml refuses to clobber existing GitHub Releases"
   fi
+  assert_file_fixed "release.yml uploads update.json artifact" "$release_yml" 'build/release/update.json'
+  assert_file_fixed "release.yml attaches update.json to GitHub Release" "$release_yml" 'gh release create "$TAG" "$DMG" "$SHA" "$MANIFEST"'
   assert_file_fixed "release.yml titles GitHub Releases with the tag" "$release_yml" '--title "$TAG"'
   assert_file_fixed "release.yml unsets HOMEBREW_NO_AUTO_UPDATE before cask bump" "$release_yml" "unset HOMEBREW_NO_AUTO_UPDATE"
   assert_file_fixed "release.yml retries checking release URL reachability" "$release_yml" 'curl --fail --silent --show-error --location --head "$RELEASE_URL"'
@@ -889,7 +925,48 @@ run_workflow_contract_tests() {
   fi
 }
 
+run_update_manifest_tests() {
+  printf '\n== generate-update-manifest.sh contract tests ==\n'
+
+  if [[ ! -x "$MANIFEST_GENERATOR" ]]; then
+    fail "generate-update-manifest.sh exists and is executable" "missing or not executable: ${MANIFEST_GENERATOR}"
+    return
+  fi
+  pass "generate-update-manifest.sh exists and is executable"
+
+  local valid_sha="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  local out_json="${TMP_DIR}/update-manifest.json"
+
+  assert_fails "manifest rejects missing arguments" "$MANIFEST_GENERATOR"
+  assert_fails "manifest rejects invalid version" "$MANIFEST_GENERATOR" --version "1.0" --build-number 1 --sha256 "$valid_sha"
+  assert_fails "manifest rejects zero build number" "$MANIFEST_GENERATOR" --version "1.0.0" --build-number 0 --sha256 "$valid_sha"
+  assert_fails "manifest rejects invalid sha256" "$MANIFEST_GENERATOR" --version "1.0.0" --build-number 1 --sha256 "not-hex"
+  assert_fails "manifest rejects invalid min-os" "$MANIFEST_GENERATOR" --version "1.0.0" --build-number 1 --sha256 "$valid_sha" --min-os "26"
+  assert_fails "manifest rejects invalid published-at" "$MANIFEST_GENERATOR" --version "1.0.0" --build-number 1 --sha256 "$valid_sha" --published-at "2026-12-23"
+
+  assert_succeeds "manifest generates valid update.json" \
+    "$MANIFEST_GENERATOR" \
+    --version "v1.2.3" \
+    --build-number 42 \
+    --sha256 "$valid_sha" \
+    --min-os "26.0" \
+    --published-at "2026-12-23T12:00:00Z" \
+    --output "$out_json"
+
+  assert_succeeds "manifest JSON has expected fields and URLs" ruby -rjson -e '
+    doc = JSON.parse(File.read(ARGV[0]))
+    abort "version" unless doc["version"] == "1.2.3"
+    abort "build" unless doc["build"] == 42
+    abort "minOS" unless doc["minimumSystemVersion"] == "26.0"
+    abort "sha256" unless doc["sha256"] == ARGV[1]
+    abort "dmgURL" unless doc["dmgURL"] == "https://github.com/tsndr/Maskerade/releases/download/v1.2.3/Maskerade-1.2.3.dmg"
+    abort "notesURL" unless doc["releaseNotesURL"] == "https://github.com/tsndr/Maskerade/releases/tag/v1.2.3"
+    abort "publishedAt" unless doc["publishedAt"] == "2026-12-23T12:00:00Z"
+  ' "$out_json" "$valid_sha"
+}
+
 run_render_cask_tests
+run_update_manifest_tests
 run_release_guard_tests
 run_workflow_contract_tests
 

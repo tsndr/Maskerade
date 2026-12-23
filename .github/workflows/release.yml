@@ -291,6 +291,7 @@ jobs:
           path: |
             build/release/Maskerade-*.dmg
             build/release/Maskerade-*.dmg.sha256
+            build/release/update.json
             build/release/maskerade.rb
           if-no-files-found: error
 
@@ -306,13 +307,14 @@ jobs:
           TAG="v${VERSION}"
           DMG="build/release/Maskerade-${VERSION}.dmg"
           SHA="build/release/Maskerade-${VERSION}.dmg.sha256"
+          MANIFEST="build/release/update.json"
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "::error::GitHub Release '${TAG}' already exists; refusing to overwrite a published release."
             exit 1
           fi
 
-          gh release create "$TAG" "$DMG" "$SHA" \
+          gh release create "$TAG" "$DMG" "$SHA" "$MANIFEST" \
             --target "$GITHUB_SHA" \
             --title "$TAG" \
             --generate-notes

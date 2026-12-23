@@ -42,7 +42,8 @@ release: $(PROJECT) ## Build universal Release configuration
 		-destination generic/platform=macOS \
 		-derivedDataPath $(DERIVED_DATA) \
 		ARCHS="arm64 x86_64" \
-		ONLY_ACTIVE_ARCH=NO
+		ONLY_ACTIVE_ARCH=NO \
+		MASKERADE_AUTO_UPDATE_ENABLED=NO
 
 package: $(PROJECT) ## Build local ad-hoc universal DMG
 	./scripts/release.sh --allow-adhoc --skip-notarize --skip-tests

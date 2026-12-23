@@ -61,6 +61,7 @@ Explore the interactive multi-display preview on the [Maskerade website](https:/
 - **Hot-plug, wake, full-screen & lock aware:** Debounces display connect/disconnect, scaling, arrangement, and wake events so Thunderbolt docks and clamshell transitions settle cleanly with zero thrashing. Events triggered while locked or in full-screen are handled safely without jarring transitions.
 - **Fast cache & zero unnecessary flashes:** Rendered wallpapers are cached by source SHA-256 prefix and display geometry for instant monitor reconnection, and displays sharing identical geometry deduplicate to a single render. Cache hits skip re-rendering and UI state flashes, and if `Index.plist` is already in sync on launch or wake, Maskerade skips restarting `WallpaperAgent` completely.
 - **Stays out of your way:** Opens centered beneath its menu bar icon when space allows (clamping cleanly at screen edges), and supports **Launch at Login** (`SMAppService`) and **Hide menubar icon** (keeps running silently in the background; open Maskerade again from Spotlight or Finder to bring the icon back).
+- **Built-in verified updates:** Automatically checks GitHub Releases on startup, daily in the background, and up to once per hour when opened. Downloads are verified with SHA-256, Apple Developer ID Team ID pinning, and Gatekeeper notarization checks before prompting to install and restart.
 
 ---
 
@@ -157,6 +158,7 @@ killall WallpaperAgent
 
 ```sh
 rm -rf "$HOME/Library/Application Support/Maskerade"
+rm -rf "$HOME/Library/Caches/dev.tsndr.maskerade"
 rm -f "$HOME/Library/Preferences/dev.tsndr.maskerade.plist"
 ```
 
@@ -194,6 +196,7 @@ rm -f "$HOME/Library/Preferences/dev.tsndr.maskerade.plist"
 │   ├── Rendering/                # WallpaperRenderer (CoreGraphics / ImageIO)
 │   ├── System/                   # LoginItemManager (SMAppService)
 │   ├── UI/                       # MenuBarView, MenuBarWindowPositioner
+│   ├── Updates/                  # UpdateManifest, UpdateFetcher, UpdateVerifier, UpdateInstaller, UpdateManager
 │   └── Wallpaper/                # SourceStore, IndexPlistStore, WallpaperApplier
 └── Tests/                        # Unit tests for rendering, geometry, plist & store
 ```

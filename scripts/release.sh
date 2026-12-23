@@ -244,6 +244,8 @@ DMG_BG_GENERATOR="${SCRIPT_DIR}/generate-dmg-background.swift"
 [[ -f "$DMG_BG_GENERATOR" ]] || die "DMG background generator not found at $DMG_BG_GENERATOR"
 DMG_DSSTORE_GENERATOR="${SCRIPT_DIR}/generate-dmg-dsstore.swift"
 [[ -f "$DMG_DSSTORE_GENERATOR" ]] || die "DMG .DS_Store generator not found at $DMG_DSSTORE_GENERATOR"
+UPDATE_MANIFEST_GENERATOR="${SCRIPT_DIR}/generate-update-manifest.sh"
+[[ -x "$UPDATE_MANIFEST_GENERATOR" ]] || die "Update manifest generator not found or not executable at $UPDATE_MANIFEST_GENERATOR"
 
 if [[ "$SIGNING_MODE" == "developer-id" && "$SKIP_NOTARIZE" -ne 1 ]]; then
   require_cmd xcrun
@@ -312,6 +314,7 @@ BUILD_ARGS=(
 )
 
 if [[ "$SIGNING_MODE" == "developer-id" ]]; then
+  EXPECTED_AUTO_UPDATE="YES"
   CODE_SIGN_FLAGS="--timestamp --options=runtime"
   if [[ -n "$KEYCHAIN_PATH" ]]; then
     CODE_SIGN_FLAGS="${CODE_SIGN_FLAGS} --keychain ${KEYCHAIN_PATH}"
@@ -320,14 +323,17 @@ if [[ "$SIGNING_MODE" == "developer-id" ]]; then
     "CODE_SIGN_IDENTITY=${DEVELOPER_ID_APPLICATION}"
     "ENABLE_HARDENED_RUNTIME=YES"
     "OTHER_CODE_SIGN_FLAGS=${CODE_SIGN_FLAGS}"
+    "MASKERADE_AUTO_UPDATE_ENABLED=YES"
   )
   if [[ -n "${APPLE_TEAM_ID:-}" ]]; then
     BUILD_ARGS+=("DEVELOPMENT_TEAM=${APPLE_TEAM_ID}")
   fi
 else
+  EXPECTED_AUTO_UPDATE="NO"
   BUILD_ARGS+=(
     "CODE_SIGN_IDENTITY=-"
     "ENABLE_HARDENED_RUNTIME=NO"
+    "MASKERADE_AUTO_UPDATE_ENABLED=NO"
   )
 fi
 
@@ -349,9 +355,11 @@ fi
 
 ACTUAL_VERSION="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_PLIST")"
 ACTUAL_BUILD="$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP_PLIST")"
+ACTUAL_AUTO_UPDATE="$(/usr/libexec/PlistBuddy -c "Print :MaskeradeAutoUpdateEnabled" "$APP_PLIST")"
 
 [[ "$ACTUAL_VERSION" == "$VERSION" ]] || die "CFBundleShortVersionString mismatch: expected '${VERSION}', got '${ACTUAL_VERSION}'"
 [[ "$ACTUAL_BUILD" == "$BUILD_NUMBER" ]] || die "CFBundleVersion mismatch: expected '${BUILD_NUMBER}', got '${ACTUAL_BUILD}'"
+[[ "$ACTUAL_AUTO_UPDATE" == "$EXPECTED_AUTO_UPDATE" ]] || die "MaskeradeAutoUpdateEnabled mismatch: expected '${EXPECTED_AUTO_UPDATE}', got '${ACTUAL_AUTO_UPDATE}'"
 
 codesign --verify --deep --strict --verbose=2 "$APP_PATH"
 
@@ -474,12 +482,25 @@ if [[ "$SIGNING_MODE" == "developer-id" ]]; then
   fi
 fi
 
-echo "==> Writing checksum and release metadata"
+echo "==> Writing checksum, update manifest, and release metadata"
 SHA256="$(shasum -a 256 "$DMG_PATH" | awk '{print $1}')"
 SHA256_FILE="${DMG_PATH}.sha256"
+MANIFEST_NAME="update.json"
+MANIFEST_PATH="${OUTPUT_DIR}/${MANIFEST_NAME}"
 RELEASE_ENV="${OUTPUT_DIR}/release.env"
+MIN_OS="$(read_project_setting MACOSX_DEPLOYMENT_TARGET)"
+if [[ -z "$MIN_OS" ]]; then
+  MIN_OS="26.0"
+fi
 
 printf '%s  %s\n' "$SHA256" "$DMG_NAME" > "$SHA256_FILE"
+
+"$UPDATE_MANIFEST_GENERATOR" \
+  --version "$VERSION" \
+  --build-number "$BUILD_NUMBER" \
+  --sha256 "$SHA256" \
+  --min-os "$MIN_OS" \
+  --output "$MANIFEST_PATH"
 
 cat > "$RELEASE_ENV" <<EOF
 VERSION=${VERSION}
@@ -487,6 +508,8 @@ BUILD_NUMBER=${BUILD_NUMBER}
 DMG_NAME=${DMG_NAME}
 DMG_PATH=${DMG_PATH}
 SHA256=${SHA256}
+MANIFEST_NAME=${MANIFEST_NAME}
+MANIFEST_PATH=${MANIFEST_PATH}
 EOF
 
 echo "==> Release complete: ${DMG_PATH} (sha256: ${SHA256})"

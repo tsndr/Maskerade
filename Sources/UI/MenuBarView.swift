@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 
 struct MenuBarView: View {
     @Bindable var coordinator: WallpaperCoordinator
+    var updateManager: UpdateManager
     @Environment(\.dismiss) private var dismiss
     @State private var isDropTargeted = false
 
@@ -19,6 +20,10 @@ struct MenuBarView: View {
                 statusBanner(message)
             }
 
+            if updateManager.state != .idle {
+                updateBanner
+            }
+
             Divider()
 
             footerSection
@@ -28,6 +33,7 @@ struct MenuBarView: View {
         .background(MenuBarWindowCenteringView().frame(width: 0, height: 0).allowsHitTesting(false))
         .onAppear {
             coordinator.refreshPopoverState()
+            updateManager.checkIfInvokedIntervalElapsed()
         }
     }
 
@@ -212,6 +218,121 @@ struct MenuBarView: View {
         .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
     }
 
+    @ViewBuilder
+    private var updateBanner: some View {
+        switch updateManager.state {
+        case .idle:
+            EmptyView()
+        case let .available(manifest):
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.down.circle.fill")
+                        .foregroundStyle(Color.accentColor)
+                        .font(.caption)
+                        .accessibilityHidden(true)
+                    Text("Update available: v\(manifest.version.description)")
+                        .font(.caption.weight(.medium))
+                    Spacer(minLength: 4)
+                    Button("Notes") {
+                        NSWorkspace.shared.open(manifest.releaseNotesURL)
+                    }
+                    .buttonStyle(.link)
+                    .font(.caption)
+                }
+
+                HStack(spacing: 6) {
+                    Button("Update") {
+                        updateManager.installAvailableUpdate()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+
+                    Button("Later") {
+                        updateManager.dismissAvailableUpdate()
+                    }
+                    .controlSize(.small)
+                }
+            }
+            .padding(8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        case let .downloading(manifest, progress):
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Text("Downloading v\(manifest.version.description)…")
+                        .font(.caption.weight(.medium))
+                    Spacer(minLength: 4)
+                    Button("Cancel") {
+                        updateManager.cancelInstall()
+                    }
+                    .controlSize(.mini)
+                }
+                if let progress {
+                    ProgressView(value: progress)
+                        .controlSize(.small)
+                } else {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+            }
+            .padding(8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        case let .verifying(manifest):
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("Verifying v\(manifest.version.description)…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        case let .installing(manifest):
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("Installing v\(manifest.version.description)…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        case let .failed(message, fallbackURL):
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                        .font(.caption)
+                        .padding(.top, 1)
+                        .accessibilityHidden(true)
+                    Text(message)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                HStack(spacing: 6) {
+                    if let fallbackURL {
+                        Button("Download Manually") {
+                            NSWorkspace.shared.open(fallbackURL)
+                        }
+                        .controlSize(.small)
+                    }
+                    Button("Dismiss") {
+                        updateManager.dismissAvailableUpdate()
+                    }
+                    .controlSize(.small)
+                }
+            }
+            .padding(8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        }
+    }
+
     private var footerSection: some View {
         VStack(spacing: 8) {
             HStack {
@@ -289,6 +410,9 @@ struct MenuBarView: View {
 
 #if DEBUG
 #Preview {
-    MenuBarView(coordinator: .makePreview(previewImage: nil))
+    MenuBarView(
+        coordinator: .makePreview(previewImage: nil),
+        updateManager: .makePreview()
+    )
 }
 #endif
