@@ -10,7 +10,7 @@ INSTALL_DIR   := /Applications
 INSTALLED_APP := $(INSTALL_DIR)/$(APP_NAME).app
 PROJECT_DIRS  := $(shell find Sources Tests Resources -type d 2>/dev/null)
 
-.PHONY: help project build release package test test-release run install uninstall clean
+.PHONY: help project build release package test test-release screenshots run install uninstall clean
 
 help: ## List available commands
 	@echo "Available commands:"
@@ -57,6 +57,9 @@ test: $(PROJECT) ## Run unit tests
 
 test-release: ## Run release pipeline tests
 	./scripts/test-release-pipeline.sh
+
+screenshots: $(PROJECT) ## Regenerate dark and light popover screenshots for README and site
+	./scripts/generate-popover-screenshots.sh
 
 run: build ## Build Debug and launch Maskerade.app
 	open $(DEBUG_APP)

@@ -2,6 +2,9 @@ import AppKit
 import Foundation
 import ImageIO
 import Observation
+#if DEBUG
+import ServiceManagement
+#endif
 import UniformTypeIdentifiers
 
 enum DisplaySyncState: Equatable, Sendable {
@@ -188,6 +191,86 @@ final class WallpaperCoordinator {
         if let previewImage {
             coordinator.thumbnails[previewAsset.sha256Prefix] = previewImage
         }
+        coordinator.displays = displays
+        coordinator.displayStates = Dictionary(
+            displays.map { ($0.uuid, .applied(wasUpscaled: false)) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        coordinator.launchAtLogin = true
+        return coordinator
+    }
+
+    private struct PreviewDisplayInspector: DisplayInspecting {
+        let previewDisplays: [DisplayProfile]
+        var isMenuBarAutoHiddenOnDesktop: Bool { false }
+        func connectedDisplays() -> [DisplayProfile] { previewDisplays }
+        func screen(for uuid: String) -> NSScreen? { nil }
+    }
+
+    private struct PreviewLoginItemManager: LoginItemManaging {
+        var status: SMAppService.Status { .enabled }
+        var isEnabled: Bool { true }
+        var requiresApproval: Bool { false }
+        func setEnabled(_ enabled: Bool) throws {}
+        func openSystemSettings() {}
+    }
+
+    static func makeShowcasePreview(
+        displays: [DisplayProfile],
+        defaultThumbnails: [(id: String, fileName: String, image: NSImage)],
+        customDisplayUUID: String?,
+        customThumbnails: [(id: String, fileName: String, image: NSImage)],
+        userDefaults: UserDefaults
+    ) -> WallpaperCoordinator {
+        let coordinator = WallpaperCoordinator(
+            displayInspector: PreviewDisplayInspector(previewDisplays: displays),
+            loginItemManager: PreviewLoginItemManager(),
+            userDefaults: userDefaults
+        )
+        var assets: [String: SourceWallpaper] = [:]
+        var defaultIDs: [String] = []
+        for item in defaultThumbnails {
+            let asset = SourceWallpaper(
+                storedURL: URL(fileURLWithPath: "/tmp/\(item.fileName)"),
+                originalFileName: item.fileName,
+                originalPath: "/Pictures/Wallpapers/\(item.fileName)",
+                sha256Prefix: item.id,
+                outputExtension: "jpg"
+            )
+            assets[item.id] = asset
+            defaultIDs.append(item.id)
+            coordinator.thumbnails[item.id] = item.image
+        }
+
+        var overrides: [String: WallpaperPlaylist] = [:]
+        if let customDisplayUUID, !customThumbnails.isEmpty {
+            var customIDs: [String] = []
+            for item in customThumbnails {
+                let asset = SourceWallpaper(
+                    storedURL: URL(fileURLWithPath: "/tmp/\(item.fileName)"),
+                    originalFileName: item.fileName,
+                    originalPath: "/Pictures/Wallpapers/\(item.fileName)",
+                    sha256Prefix: item.id,
+                    outputExtension: "jpg"
+                )
+                assets[item.id] = asset
+                customIDs.append(item.id)
+                coordinator.thumbnails[item.id] = item.image
+            }
+            overrides[customDisplayUUID] = WallpaperPlaylist(
+                assetIDs: customIDs,
+                shuffle: ShuffleSettings(interval: .every30Minutes, order: .random)
+            )
+        }
+
+        coordinator.library = WallpaperLibrary(
+            assets: assets,
+            defaultPlaylist: WallpaperPlaylist(
+                assetIDs: defaultIDs,
+                shuffle: ShuffleSettings(interval: .every30Minutes, order: .random)
+            ),
+            displayOverrides: overrides
+        )
         coordinator.displays = displays
         coordinator.displayStates = Dictionary(
             displays.map { ($0.uuid, .applied(wasUpscaled: false)) },
