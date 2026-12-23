@@ -8,8 +8,8 @@
       name="description"
       content="Blend the MacBook notch into a pure-black menu bar and keep stray wallpaper from bleeding behind maximized windows, automatically fitted to every display and Space."
     />
-    <meta name="theme-color" content="#0a0b0f" media="(prefers-color-scheme: dark)" />
-    <meta name="theme-color" content="#f2f3f7" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#121110" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#f7f3ec" media="(prefers-color-scheme: light)" />
     <link rel="canonical" href="https://tsndr.github.io/Maskerade/" />
     <link rel="icon" type="image/svg+xml" href="assets/favicon.svg" />
     <link rel="apple-touch-icon" href="assets/apple-touch-icon.png" />
@@ -127,7 +127,7 @@
     </header>
 
     <main id="main">
-      <section id="top" class="hero">
+      <section id="top" class="hero" data-hero-mood="twilight">
         <div class="hero-glow" aria-hidden="true"></div>
         <div class="container hero-inner">
           <div class="hero-icon">
@@ -148,7 +148,8 @@
           </div>
 
           <h1 class="hero-title">
-            No visible notch. No wallpaper peeking past maximized windows.
+            No visible notch. No wallpaper <em class="serif-accent">peeking</em> past maximized
+            windows.
           </h1>
           <p class="hero-subtitle">
             Maskerade blends your menu bar into pure black and rounds all four wallpaper corners to
@@ -416,7 +417,9 @@
         <div class="container">
           <div class="section-header">
             <p class="eyebrow">Why Maskerade</p>
-            <h2 class="section-title">A calmer screen when every window is maximized.</h2>
+            <h2 class="section-title">
+              A <em class="serif-accent">calmer</em> screen when every window is maximized.
+            </h2>
             <p class="section-lead">
               On macOS, the notch cuts through a translucent menu bar while slivers of wallpaper
               still peek around maximized windows. Maskerade frames your desktop in pure black so
@@ -448,7 +451,7 @@
                       <path d="M3.5 8.5 6.5 11.5 12.5 5" />
                     </svg>
                   </span>
-                  <span>Native <strong>Launch at Login</strong> via <code>SMAppService</code> for an instant clean setup</span>
+                  <span>Native <strong>Launch at Login</strong> so your desk starts clean every morning</span>
                 </li>
                 <li>
                   <span class="check-badge" aria-hidden="true">
@@ -485,8 +488,7 @@
           </div>
 
           <div class="feature-grid">
-            <article class="feature-card feature-card-wide">
-              <span class="feature-tag">NSScreen + Quartz</span>
+            <article class="feature-card">
               <div class="feature-icon" aria-hidden="true">
                 <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
                   <rect x="2.5" y="4" width="19" height="13" rx="2.5" />
@@ -494,16 +496,14 @@
                   <path d="M12 17v3" />
                 </svg>
               </div>
-              <h3>Per-display geometry</h3>
+              <h3>Fits every display automatically</h3>
               <p>
-                Measures each screen's Retina scale, notch <code>safeAreaInsets.top</code>, and
-                Quartz menu bar height for a pixel-exact black bar on laptops and external monitors
-                alike.
+                Measures your MacBook notch alongside every external monitor so the black menu bar
+                sits flush on laptops, Studio Displays, and 4K screens alike.
               </p>
             </article>
 
-            <article class="feature-card feature-card-wide">
-              <span class="feature-tag">CoreGraphics · Display P3</span>
+            <article class="feature-card">
               <div class="feature-icon" aria-hidden="true">
                 <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
                   <path d="M12 3c6.8 0 9 2.2 9 9s-2.2 9-9 9-9-2.2-9-9 2.2-9 9-9Z" />
@@ -512,9 +512,8 @@
               </div>
               <h3>Continuous 16.3 pt corners</h3>
               <p>
-                Matches macOS window curvature with Apple's continuous Bezier curve so stray
-                wallpaper disappears behind maximized windows, preserving Display P3 color and EXIF
-                orientation.
+                Matches macOS window curvature with continuous rounded corners so stray wallpaper
+                disappears behind maximized windows, preserving rich Display P3 color.
               </p>
             </article>
 
@@ -525,38 +524,10 @@
                   <path d="M7 19h12a2 2 0 0 0 2-2V8" />
                 </svg>
               </div>
-              <h3>Every Space in sync</h3>
+              <h3>In sync across every Space</h3>
               <p>
-                Updates every connected display across all virtual desktops in one pass, keeps lock
-                screens untouched, and catches new Spaces automatically.
-              </p>
-            </article>
-
-            <article class="feature-card">
-              <div class="feature-icon" aria-hidden="true">
-                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M13 2 4.5 13H12l-1 9 8.5-11H12l1-9Z" />
-                </svg>
-              </div>
-              <h3>Hot-plug &amp; wake aware</h3>
-              <p>
-                Debounces Thunderbolt docks, display switches, and wake events so external displays
-                stay seamless without flickering back to a frosted bar.
-              </p>
-            </article>
-
-            <article class="feature-card">
-              <div class="feature-icon" aria-hidden="true">
-                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                  <ellipse cx="12" cy="5.5" rx="7.5" ry="2.5" />
-                  <path d="M4.5 5.5v6.5c0 1.38 3.36 2.5 7.5 2.5s7.5-1.12 7.5-2.5V5.5" />
-                  <path d="M4.5 12v6.5c0 1.38 3.36 2.5 7.5 2.5s7.5-1.12 7.5-2.5V12" />
-                </svg>
-              </div>
-              <h3>SHA-256 cache</h3>
-              <p>
-                Caches renders by source hash and exact display geometry for instant reconnects and
-                zero redundant <code>WallpaperAgent</code> restarts.
+                Updates all virtual desktops in one smooth pass, keeps your lock screen untouched,
+                and handles Thunderbolt docks, wake events, and new Spaces seamlessly.
               </p>
             </article>
 
@@ -567,10 +538,10 @@
                   <path d="m9 12 2 2 4-4" />
                 </svg>
               </div>
-              <h3>Free, private &amp; open source</h3>
+              <h3>Quiet, private &amp; open source</h3>
               <p>
-                MIT-licensed Swift 6 with zero third-party packages, zero analytics, and zero
-                background network calls. Everything stays on your Mac.
+                Built in native Swift with zero third-party packages, zero analytics, and instant
+                local caching so it stays completely out of your way.
               </p>
             </article>
           </div>
@@ -699,6 +670,14 @@
                 The cask formula and release pipeline are ready to ship as soon as the repo reaches
                 75 stars.
               </p>
+              <blockquote class="maker-note">
+                <p>
+                  "I built Maskerade because I wanted a calmer MacBook screen without the notch or
+                  stray wallpaper edges breaking focus. If it makes your desk feel a little nicer
+                  too, a star on GitHub goes a long way."
+                </p>
+                <footer>tsndr · creator of Maskerade</footer>
+              </blockquote>
             </div>
           </article>
 

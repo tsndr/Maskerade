@@ -69,6 +69,7 @@ function initThemeSwitcher() {
 }
 
 function initBeforeAfterSlider() {
+  const hero = document.getElementById("top");
   const frame = document.getElementById("compare-frame");
   const slider = document.getElementById("compare-slider");
   const leftBadge = document.getElementById("compare-badge-left");
@@ -158,6 +159,9 @@ function initBeforeAfterSlider() {
         return;
       }
       frame.dataset.heroWallpaper = choice;
+      if (hero) {
+        hero.dataset.heroMood = choice;
+      }
       for (const item of backdropButtons) {
         item.setAttribute("aria-pressed", String(item === button));
       }

@@ -638,6 +638,8 @@ test("site static integrity checks", (t) => {
   assert.match(html, /brew install --cask maskerade/, "Missing planned Homebrew cask command");
   assert.match(html, /maximized windows/i, "Landing copy should highlight maximized windows pain point");
   assert.match(html, /Star on GitHub/, "Landing copy should include Star on GitHub CTA");
+  assert.match(html, /class="maker-note"/, "Missing cozy maker note");
+  assert.match(html, /data-hero-mood="twilight"/, "Hero should declare initial ambient mood");
   assert.doesNotMatch(html, /—/, "Em dash found in site/index.html");
 });
 
@@ -785,6 +787,7 @@ test("site stylesheet and app hygiene checks", () => {
   assert.match(appJs, /data-checksum-copy/, "app.js should sync data-checksum-copy");
   assert.match(appJs, /data-star-count/, "app.js should sync data-star-count");
   assert.match(appJs, /data-homebrew-badge/, "app.js should sync data-homebrew-badge");
+  assert.match(appJs, /dataset\.heroMood/, "app.js should sync hero ambient mood with backdrop");
   assert.doesNotMatch(css, /—/, "Em dash found in site/styles.css");
   assert.doesNotMatch(appJs, /—/, "Em dash found in site/app.js");
   assert.doesNotMatch(repoStatsJs, /—/, "Em dash found in site/lib/repo-stats.js");
