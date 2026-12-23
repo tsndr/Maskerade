@@ -499,7 +499,14 @@ button {
   inset: 0;
 }
 
+.compare-before {
+  z-index: 1;
+  isolation: isolate;
+}
+
 .compare-after {
+  z-index: 2;
+  isolation: isolate;
   background: #000000;
   clip-path: inset(0 0 0 var(--split, 52%));
 }
@@ -583,7 +590,7 @@ button {
 }
 
 .sim-menubar-masked {
-  background: transparent;
+  background: #000000;
 }
 
 .sim-menubar-left,

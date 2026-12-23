@@ -650,6 +650,16 @@ test("site stylesheet and app hygiene checks", () => {
     /\.source-details-body\s+code\s*\{[^}]*overflow-wrap:\s*anywhere;/s,
     ".source-details-body code should wrap long paths",
   );
+  assert.match(
+    css,
+    /\.compare-after\s*\{[^}]*z-index:\s*2;/s,
+    ".compare-after should stack above .compare-before",
+  );
+  assert.match(
+    css,
+    /\.sim-menubar-masked\s*\{[^}]*background:\s*#000000;/s,
+    ".sim-menubar-masked should stay solid black",
+  );
   assert.match(appJs, /data-checksum-code/, "app.js should sync data-checksum-code");
   assert.match(appJs, /data-checksum-copy/, "app.js should sync data-checksum-copy");
   assert.doesNotMatch(css, /—/, "Em dash found in site/styles.css");
