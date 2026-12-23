@@ -87,19 +87,18 @@ export function formatHomebrewStarProgress(stars) {
       target: HOMEBREW_COMMUNITY_STARS,
       percent: Math.round((stars / HOMEBREW_COMMUNITY_STARS) * 1000) / 10,
       badgeText: `${stars} / ${HOMEBREW_COMMUNITY_STARS} stars`,
-      progressText: `${remaining} more ${noun} to reach Homebrew's ${HOMEBREW_COMMUNITY_STARS}-star threshold`,
+      progressText: `${remaining} more ${noun} to unlock official Homebrew Cask`,
       reachedCommunityGoal: false,
     };
   }
 
   if (stars < HOMEBREW_SELF_SUBMIT_STARS) {
-    const remaining = HOMEBREW_SELF_SUBMIT_STARS - stars;
     return {
       stars,
       target: HOMEBREW_SELF_SUBMIT_STARS,
       percent: Math.round((stars / HOMEBREW_SELF_SUBMIT_STARS) * 1000) / 10,
       badgeText: `${stars} / ${HOMEBREW_SELF_SUBMIT_STARS} stars`,
-      progressText: `75-star community threshold reached (${remaining} to ${HOMEBREW_SELF_SUBMIT_STARS} for self-submission)`,
+      progressText: "75-star threshold reached! Eligible for Homebrew Cask",
       reachedCommunityGoal: true,
     };
   }
@@ -109,7 +108,7 @@ export function formatHomebrewStarProgress(stars) {
     target: HOMEBREW_SELF_SUBMIT_STARS,
     percent: 100,
     badgeText: `${stars.toLocaleString("en-US")} stars`,
-    progressText: "Homebrew star threshold reached. Thanks for the support!",
+    progressText: "Homebrew star goal reached. Thanks for the support!",
     reachedCommunityGoal: true,
   };
 }

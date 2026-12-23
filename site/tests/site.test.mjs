@@ -665,7 +665,7 @@ test("repo-stats validates GitHub payloads, caches with TTL, and formats Homebre
     target: 75,
     percent: 20,
     badgeText: "15 / 75 stars",
-    progressText: "60 more stars to reach Homebrew's 75-star threshold",
+    progressText: "60 more stars to unlock official Homebrew Cask",
     reachedCommunityGoal: false,
   });
 
@@ -674,7 +674,7 @@ test("repo-stats validates GitHub payloads, caches with TTL, and formats Homebre
     target: 75,
     percent: 98.7,
     badgeText: "74 / 75 stars",
-    progressText: "1 more star to reach Homebrew's 75-star threshold",
+    progressText: "1 more star to unlock official Homebrew Cask",
     reachedCommunityGoal: false,
   });
 
@@ -683,7 +683,7 @@ test("repo-stats validates GitHub payloads, caches with TTL, and formats Homebre
     target: 225,
     percent: 40,
     badgeText: "90 / 225 stars",
-    progressText: "75-star community threshold reached (135 to 225 for self-submission)",
+    progressText: "75-star threshold reached! Eligible for Homebrew Cask",
     reachedCommunityGoal: true,
   });
 
@@ -692,7 +692,7 @@ test("repo-stats validates GitHub payloads, caches with TTL, and formats Homebre
     target: 225,
     percent: 100,
     badgeText: "1,200 stars",
-    progressText: "Homebrew star threshold reached. Thanks for the support!",
+    progressText: "Homebrew star goal reached. Thanks for the support!",
     reachedCommunityGoal: true,
   });
 
