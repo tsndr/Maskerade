@@ -18,9 +18,10 @@ import {
 const THEME_STORAGE_KEY = "maskerade-theme";
 const SAFE_ASSET_FILENAME_RE = /^[A-Za-z0-9._-]+$/;
 const VALID_HERO_BACKDROPS = new Set(["twilight", "daylight", "solar"]);
-const colorSchemeQuery = window.matchMedia
-  ? window.matchMedia("(prefers-color-scheme: dark)")
-  : { matches: true, addEventListener: null };
+const colorSchemeQuery =
+  typeof window !== "undefined" && window.matchMedia
+    ? window.matchMedia("(prefers-color-scheme: dark)")
+    : { matches: true, addEventListener: null };
 
 const state = {
   splitPercent: 52,
@@ -68,7 +69,7 @@ function initThemeSwitcher() {
   }
 }
 
-function initBeforeAfterSlider() {
+export function initBeforeAfterSlider() {
   const hero = document.getElementById("top");
   const frame = document.getElementById("compare-frame");
   const slider = document.getElementById("compare-slider");
@@ -108,13 +109,34 @@ function initBeforeAfterSlider() {
 
   let activePointerId = null;
 
+  function setDragging(isDragging) {
+    document.documentElement.classList.toggle("is-compare-dragging", isDragging);
+  }
+
+  function endDrag() {
+    if (activePointerId === null) {
+      return;
+    }
+    activePointerId = null;
+    setDragging(false);
+  }
+
   frame.addEventListener("pointerdown", (event) => {
     if (event.button !== 0 && event.pointerType === "mouse") {
       return;
     }
+    if (event.pointerType === "mouse" && typeof event.preventDefault === "function") {
+      event.preventDefault();
+    }
     activePointerId = event.pointerId;
+    // Apply drag cursor class before pointer capture so the capturing element inherits ew-resize.
+    setDragging(true);
     if (typeof frame.setPointerCapture === "function") {
-      frame.setPointerCapture(event.pointerId);
+      try {
+        frame.setPointerCapture(event.pointerId);
+      } catch {
+        // Ignore synthetic or non-capturable pointer events.
+      }
     }
     updateFromClientX(event.clientX);
   });
@@ -128,12 +150,14 @@ function initBeforeAfterSlider() {
 
   function stopDrag(event) {
     if (activePointerId === event.pointerId) {
-      activePointerId = null;
+      endDrag();
     }
   }
 
   frame.addEventListener("pointerup", stopDrag);
   frame.addEventListener("pointercancel", stopDrag);
+  frame.addEventListener("lostpointercapture", stopDrag);
+  window.addEventListener("blur", endDrag);
 
   slider.addEventListener("keydown", (event) => {
     const step = event.shiftKey ? 10 : 3;
@@ -392,8 +416,10 @@ async function initRepoStars() {
   }
 }
 
-initThemeSwitcher();
-initBeforeAfterSlider();
-initCopyButtons();
-initLatestRelease();
-initRepoStars();
+if (typeof document !== "undefined" && typeof window !== "undefined") {
+  initThemeSwitcher();
+  initBeforeAfterSlider();
+  initCopyButtons();
+  initLatestRelease();
+  initRepoStars();
+}

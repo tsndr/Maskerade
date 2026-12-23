@@ -45,6 +45,8 @@ import {
   formatHomebrewStarProgress,
 } from "../lib/repo-stats.js";
 
+import { initBeforeAfterSlider } from "../app.js";
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SITE_DIR = path.resolve(__dirname, "..");
 
@@ -749,6 +751,11 @@ test("site stylesheet and app hygiene checks", () => {
     /\.compare-slider\s*\{[^}]*cursor:\s*ew-resize;/s,
     ".compare-slider should set cursor: ew-resize",
   );
+  assert.match(
+    css,
+    /:root\.is-compare-dragging,\s*:root\.is-compare-dragging\s*\*\s*\{[^}]*cursor:\s*ew-resize\s*!important;/s,
+    "Active compare drag should keep ew-resize cursor across the document",
+  );
   assert.doesNotMatch(css, /\.studio-card\b/, "Removed studio CSS should not remain");
   assert.doesNotMatch(css, /\.preview-stage\b/, "Removed preview stage CSS should not remain");
   assert.doesNotMatch(css, /\.pipeline-grid\b/, "Removed How It Works CSS should not remain");
@@ -791,4 +798,163 @@ test("site stylesheet and app hygiene checks", () => {
   assert.doesNotMatch(css, /—/, "Em dash found in site/styles.css");
   assert.doesNotMatch(appJs, /—/, "Em dash found in site/app.js");
   assert.doesNotMatch(repoStatsJs, /—/, "Em dash found in site/lib/repo-stats.js");
+});
+
+test("initBeforeAfterSlider keeps ew-resize drag class active only while dragging", () => {
+  function createClassList() {
+    const classes = new Set();
+    return {
+      contains: (name) => classes.has(name),
+      toggle: (name, force) => {
+        const shouldAdd = force === undefined ? !classes.has(name) : Boolean(force);
+        if (shouldAdd) {
+          classes.add(name);
+        } else {
+          classes.delete(name);
+        }
+        return shouldAdd;
+      },
+    };
+  }
+
+  function createEventTarget() {
+    const listeners = new Map();
+    return {
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) {
+          listeners.set(type, []);
+        }
+        listeners.get(type).push(fn);
+      },
+      dispatch(type, event = {}) {
+        for (const fn of listeners.get(type) || []) {
+          fn(event);
+        }
+      },
+    };
+  }
+
+  const rootClassList = createClassList();
+  const capturedOrder = [];
+  const frameStyleProps = new Map();
+  const frameTarget = createEventTarget();
+  const frame = {
+    ...frameTarget,
+    dataset: {},
+    style: { setProperty: (k, v) => frameStyleProps.set(k, v) },
+    getBoundingClientRect: () => ({ left: 100, width: 200 }),
+    setPointerCapture(pointerId) {
+      capturedOrder.push({
+        pointerId,
+        hadDragClass: rootClassList.contains("is-compare-dragging"),
+      });
+    },
+  };
+
+  const sliderAttrs = new Map();
+  const slider = {
+    ...createEventTarget(),
+    setAttribute: (k, v) => sliderAttrs.set(k, v),
+  };
+
+  const leftBadge = { classList: createClassList() };
+  const rightBadge = { classList: createClassList() };
+  const winTarget = createEventTarget();
+
+  const prevDocument = globalThis.document;
+  const prevWindow = globalThis.window;
+
+  globalThis.document = {
+    documentElement: { classList: rootClassList },
+    getElementById(id) {
+      if (id === "compare-frame") return frame;
+      if (id === "compare-slider") return slider;
+      if (id === "compare-badge-left") return leftBadge;
+      if (id === "compare-badge-right") return rightBadge;
+      return null;
+    },
+    querySelectorAll: () => [],
+  };
+  globalThis.window = winTarget;
+
+  try {
+    initBeforeAfterSlider();
+    assert.equal(rootClassList.contains("is-compare-dragging"), false);
+
+    // Secondary mouse click should be ignored.
+    let prevented = false;
+    frame.dispatch("pointerdown", {
+      button: 2,
+      pointerType: "mouse",
+      pointerId: 1,
+      clientX: 150,
+      preventDefault: () => {
+        prevented = true;
+      },
+    });
+    assert.equal(rootClassList.contains("is-compare-dragging"), false);
+    assert.equal(prevented, false);
+
+    // Primary mouse drag sets drag class before pointer capture and keeps it through move.
+    frame.dispatch("pointerdown", {
+      button: 0,
+      pointerType: "mouse",
+      pointerId: 2,
+      clientX: 150,
+      preventDefault: () => {
+        prevented = true;
+      },
+    });
+    assert.equal(prevented, true);
+    assert.equal(rootClassList.contains("is-compare-dragging"), true);
+    assert.deepEqual(capturedOrder, [{ pointerId: 2, hadDragClass: true }]);
+    assert.equal(frameStyleProps.get("--split"), "25.00%");
+
+    frame.dispatch("pointermove", { pointerId: 2, clientX: 250 });
+    assert.equal(rootClassList.contains("is-compare-dragging"), true);
+    assert.equal(frameStyleProps.get("--split"), "75.00%");
+
+    // Releasing pointer clears drag class and stops tracking further moves.
+    frame.dispatch("pointerup", { pointerId: 2 });
+    assert.equal(rootClassList.contains("is-compare-dragging"), false);
+    frame.dispatch("pointermove", { pointerId: 2, clientX: 120 });
+    assert.equal(frameStyleProps.get("--split"), "75.00%");
+
+    // pointercancel, lostpointercapture, and window blur all clear drag state.
+    for (const endAction of [
+      () => frame.dispatch("pointercancel", { pointerId: 3 }),
+      () => frame.dispatch("lostpointercapture", { pointerId: 3 }),
+      () => winTarget.dispatch("blur"),
+    ]) {
+      frame.dispatch("pointerdown", {
+        button: 0,
+        pointerType: "mouse",
+        pointerId: 3,
+        clientX: 200,
+        preventDefault: () => {},
+      });
+      assert.equal(rootClassList.contains("is-compare-dragging"), true);
+      endAction();
+      assert.equal(rootClassList.contains("is-compare-dragging"), false);
+    }
+
+    // Touch drag does not call preventDefault so vertical scroll remains intact.
+    let touchPrevented = false;
+    frame.dispatch("pointerdown", {
+      button: 0,
+      pointerType: "touch",
+      pointerId: 4,
+      clientX: 200,
+      preventDefault: () => {
+        touchPrevented = true;
+      },
+    });
+    assert.equal(touchPrevented, false);
+    assert.equal(rootClassList.contains("is-compare-dragging"), true);
+    frame.dispatch("pointerup", { pointerId: 4 });
+    assert.equal(rootClassList.contains("is-compare-dragging"), false);
+  } finally {
+    globalThis.document = prevDocument;
+    globalThis.window = prevWindow;
+  }
 });

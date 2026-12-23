@@ -552,12 +552,14 @@ button {
   overflow: hidden;
   background: #000000;
   user-select: none;
+  -webkit-user-select: none;
   touch-action: pan-y;
 }
 
 .compare-layer {
   position: absolute;
   inset: 0;
+  pointer-events: none;
 }
 
 .compare-before {
@@ -853,6 +855,13 @@ button {
 
 .compare-slider:hover .compare-knob {
   transform: scale(1.06);
+}
+
+:root.is-compare-dragging,
+:root.is-compare-dragging * {
+  cursor: ew-resize !important;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .compare-footer {
