@@ -237,12 +237,13 @@ require_cmd hdiutil
 require_cmd shasum
 require_cmd swift
 require_cmd tiffutil
-require_cmd osascript
 require_cmd chflags
 [[ -x /usr/libexec/PlistBuddy ]] || die "/usr/libexec/PlistBuddy not found"
 
 DMG_BG_GENERATOR="${SCRIPT_DIR}/generate-dmg-background.swift"
 [[ -f "$DMG_BG_GENERATOR" ]] || die "DMG background generator not found at $DMG_BG_GENERATOR"
+DMG_DSSTORE_GENERATOR="${SCRIPT_DIR}/generate-dmg-dsstore.swift"
+[[ -f "$DMG_DSSTORE_GENERATOR" ]] || die "DMG .DS_Store generator not found at $DMG_DSSTORE_GENERATOR"
 
 if [[ "$SIGNING_MODE" == "developer-id" && "$SKIP_NOTARIZE" -ne 1 ]]; then
   require_cmd xcrun
@@ -418,7 +419,7 @@ hdiutil create \
   -format UDRW \
   "$RW_DMG_PATH"
 
-ATTACH_OUTPUT="$(hdiutil attach -readwrite -noverify -noautoopen -mountroot "$MOUNT_ROOT" "$RW_DMG_PATH")"
+ATTACH_OUTPUT="$(hdiutil attach -readwrite -noverify -noautoopen -nobrowse -mountroot "$MOUNT_ROOT" "$RW_DMG_PATH")"
 MOUNT_DEVICE="$(printf '%s\n' "$ATTACH_OUTPUT" | awk -F'\t' '$3 != "" { print $1; exit }' | sed 's/[[:space:]]*$//')"
 MOUNT_POINT="$(printf '%s\n' "$ATTACH_OUTPUT" | awk -F'\t' '$3 != "" { print $3; exit }')"
 
@@ -427,41 +428,19 @@ MOUNT_POINT="$(printf '%s\n' "$ATTACH_OUTPUT" | awk -F'\t' '$3 != "" { print $3;
 
 chflags hidden "${MOUNT_POINT}/.background"
 
-echo "==> Configuring DMG Finder window layout"
-osascript - "$MOUNT_POINT" <<'APPLESCRIPT'
-on run argv
-  set mountPath to item 1 of argv
-  set targetFolder to POSIX file mountPath as alias
-  set bgFile to POSIX file (mountPath & "/.background/background.tiff") as alias
+echo "==> Generating DMG Finder layout (.DS_Store)"
+swift -module-cache-path "${WORK_DIR}/swift-module-cache" \
+  "$DMG_DSSTORE_GENERATOR" \
+  --mount-point "$MOUNT_POINT" \
+  --volume-name "Maskerade" \
+  --background ".background/background.tiff" \
+  --window-bounds "200,300,600,428" \
+  --icon-size 112 \
+  --text-size 13 \
+  --icon "Maskerade.app:165,228" \
+  --icon "Applications:435,228"
 
-  tell application "Finder"
-    open targetFolder
-    set win to container window of targetFolder
-    set current view of win to icon view
-    set toolbar visible of win to false
-    set statusbar visible of win to false
-    set the bounds of win to {200, 140, 800, 568}
-    set viewOptions to the icon view options of win
-    set arrangement of viewOptions to not arranged
-    set icon size of viewOptions to 112
-    set text size of viewOptions to 13
-    set background picture of viewOptions to bgFile
-    set position of item "Maskerade.app" of targetFolder to {165, 228}
-    set position of item "Applications" of targetFolder to {435, 228}
-    close win
-    open targetFolder
-    update targetFolder without registering applications
-    delay 1
-    close container window of targetFolder
-  end tell
-end run
-APPLESCRIPT
-
-for _ in 1 2 3 4 5; do
-  [[ -f "${MOUNT_POINT}/.DS_Store" ]] && break
-  sleep 0.5
-done
-[[ -f "${MOUNT_POINT}/.DS_Store" ]] || die "Finder did not write .DS_Store for DMG layout"
+[[ -f "${MOUNT_POINT}/.DS_Store" ]] || die "failed to write .DS_Store for DMG layout"
 
 rm -rf "${MOUNT_POINT}/.fseventsd" 2>/dev/null || true
 sync

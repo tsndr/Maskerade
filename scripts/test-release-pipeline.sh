@@ -5,6 +5,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 RENDER_CASK="${ROOT_DIR}/scripts/render-cask.sh"
 RELEASE_SCRIPT="${ROOT_DIR}/scripts/release.sh"
+DSSTORE_GENERATOR="${ROOT_DIR}/scripts/generate-dmg-dsstore.swift"
 PROJECT_YML="${ROOT_DIR}/project.yml"
 
 WITH_PACKAGING=0
@@ -128,6 +129,178 @@ assert_file_fixed() {
   else
     fail "$label" "text not found: ${needle}"
   fi
+}
+
+verify_ds_store_file() {
+  local ds_store_path="$1"
+  local expected_bg_path="${2:-}"
+  python3 - "$ds_store_path" "$expected_bg_path" <<'PY'
+import plistlib
+import struct
+import subprocess
+import sys
+
+ds_path = sys.argv[1]
+expected_bg_path = sys.argv[2]
+
+with open(ds_path, "rb") as f:
+    data = f.read()
+
+if len(data) < 36 or data[:4] != b"\x00\x00\x00\x01" or data[4:8] != b"Bud1":
+    sys.exit("invalid Bud1 header")
+
+root_offset, root_size, root_offset2 = struct.unpack(">III", data[8:20])
+if root_offset != root_offset2 or root_size < 2048:
+    sys.exit(f"invalid Bud1 root pointers: {root_offset}, {root_size}, {root_offset2}")
+
+pos = 4 + root_offset
+num_blocks, _ = struct.unpack(">II", data[pos:pos + 8])
+pos += 8
+offsets = []
+for _ in range(num_blocks):
+    val = struct.unpack(">I", data[pos:pos + 4])[0]
+    pos += 4
+    offsets.append((val & ~0x1F, 1 << (val & 0x1F)))
+
+padded_blocks = ((num_blocks + 255) // 256) * 256
+pos += (padded_blocks - num_blocks) * 4
+
+toc_count = struct.unpack(">I", data[pos:pos + 4])[0]
+pos += 4
+toc = {}
+for _ in range(toc_count):
+    nlen = data[pos]
+    pos += 1
+    name = data[pos:pos + nlen].decode("ascii")
+    pos += nlen
+    blk_id = struct.unpack(">I", data[pos:pos + 4])[0]
+    pos += 4
+    toc[name] = blk_id
+
+if "DSDB" not in toc:
+    sys.exit("missing DSDB TOC entry")
+
+def get_block(blk_id):
+    addr, size = offsets[blk_id]
+    return data[4 + addr : 4 + addr + size]
+
+dsdb = get_block(toc["DSDB"])
+root_node, tree_height, num_records, num_nodes, page_size = struct.unpack(">IIIII", dsdb[:20])
+if page_size != 4096 or num_records < 6:
+    sys.exit(f"unexpected DSDB header: records={num_records} page_size={page_size}")
+
+def read_record(buf, p):
+    name_len = struct.unpack(">I", buf[p:p + 4])[0]
+    p += 4
+    name = buf[p:p + name_len * 2].decode("utf-16-be")
+    p += name_len * 2
+    rec_type = buf[p:p + 4].decode("latin1")
+    data_type = buf[p + 4:p + 8].decode("latin1")
+    p += 8
+    if data_type in ("long", "shor"):
+        val = struct.unpack(">I", buf[p:p + 4])[0]
+        p += 4
+    elif data_type == "bool":
+        val = bool(buf[p])
+        p += 1
+    elif data_type == "blob":
+        blen = struct.unpack(">I", buf[p:p + 4])[0]
+        p += 4
+        val = buf[p:p + blen]
+        p += blen
+    elif data_type == "type":
+        val = buf[p:p + 4].decode("latin1")
+        p += 4
+    elif data_type == "ustr":
+        ulen = struct.unpack(">I", buf[p:p + 4])[0]
+        p += 4
+        val = buf[p:p + ulen * 2].decode("utf-16-be")
+        p += ulen * 2
+    elif data_type in ("comp", "dutc"):
+        val = struct.unpack(">Q", buf[p:p + 8])[0]
+        p += 8
+    else:
+        sys.exit(f"unknown record data type: {data_type}")
+    return name, rec_type, data_type, val, p
+
+records = {}
+order_keys = []
+
+def walk(blk_id):
+    buf = get_block(blk_id)
+    next_id, count = struct.unpack(">II", buf[:8])
+    p = 8
+    if next_id == 0:
+        for _ in range(count):
+            name, rtype, dtype, val, p = read_record(buf, p)
+            records[(name, rtype)] = (dtype, val)
+            order_keys.append((name.lower(), rtype))
+    else:
+        for _ in range(count):
+            child_id = struct.unpack(">I", buf[p:p + 4])[0]
+            p += 4
+            walk(child_id)
+            name, rtype, dtype, val, p = read_record(buf, p)
+            records[(name, rtype)] = (dtype, val)
+            order_keys.append((name.lower(), rtype))
+        walk(next_id)
+
+walk(root_node)
+
+if len(records) != num_records:
+    sys.exit(f"record count mismatch: DSDB={num_records}, parsed={len(records)}")
+if order_keys != sorted(order_keys):
+    sys.exit(f"B-tree keys not sorted: {order_keys}")
+
+bwsp = plistlib.loads(records[(".", "bwsp")][1])
+assert bwsp["ShowToolbar"] is False, bwsp
+assert bwsp["ShowStatusBar"] is False, bwsp
+assert bwsp["ShowSidebar"] is False, bwsp
+assert bwsp["WindowBounds"] == "{{200, 300}, {600, 428}}", bwsp
+
+icvp = plistlib.loads(records[(".", "icvp")][1])
+assert icvp["backgroundType"] == 2, icvp
+assert icvp["iconSize"] == 112.0, icvp
+assert icvp["textSize"] == 13.0, icvp
+assert icvp["arrangeBy"] == "none", icvp
+alias = icvp["backgroundImageAlias"]
+assert isinstance(alias, bytes) and len(alias) >= 150, "missing backgroundImageAlias"
+alias_len, alias_ver = struct.unpack(">HH", alias[4:8])
+assert alias_len == len(alias) and alias_ver == 2, f"invalid alias header: len={alias_len}/{len(alias)} ver={alias_ver}"
+
+assert records[(".", "vstl")] == ("type", "icnv"), records.get((".", "vstl"))
+assert records[(".", "vSrn")] == ("long", 1), records.get((".", "vSrn"))
+
+assert (".", "pBBk") in records, "missing pBBk bookmark record"
+bookmark = bytearray(records[(".", "pBBk")][1])
+idx = 0
+while (".", f"pBB{idx}") in records:
+    bookmark.extend(records[(".", f"pBB{idx}")][1])
+    idx += 1
+assert bookmark[:4] == b"book", f"invalid bookmark magic: {bookmark[:4]!r}"
+
+for item, expected_xy in (("Maskerade.app", (165, 228)), ("Applications", (435, 228))):
+    dtype, blob = records[(item, "Iloc")]
+    assert dtype == "blob" and len(blob) == 16
+    x, y = struct.unpack(">II", blob[:8])
+    assert (x, y) == expected_xy, f"{item} position {(x, y)} != {expected_xy}"
+
+if expected_bg_path:
+    # Verify macOS resolves the stored bookmark to the mounted DMG background file.
+    resolver = """
+import Foundation
+let data = Data(base64Encoded: CommandLine.arguments[1])!
+var isStale = false
+let url = try URL(resolvingBookmarkData: data, options: [.withoutUI, .withoutMounting], relativeTo: nil, bookmarkDataIsStale: &isStale)
+print(url.standardizedFileURL.path)
+"""
+    import base64, os
+    b64 = base64.b64encode(bytes(bookmark)).decode("ascii")
+    res = subprocess.run(["swift", "-e", resolver, b64], capture_output=True, text=True, check=True)
+    resolved = os.path.realpath(res.stdout.strip())
+    expected = os.path.realpath(expected_bg_path)
+    assert resolved == expected, f"bookmark resolved to {resolved!r}, expected {expected!r}"
+PY
 }
 
 read_project_version() {
@@ -306,6 +479,44 @@ run_release_guard_tests() {
   assert_file_fixed "release.sh validates stapled Maskerade.app" "$RELEASE_SCRIPT" 'xcrun stapler validate "$APP_PATH"'
   assert_file_fixed "release.sh assesses Maskerade.app with spctl --type exec" "$RELEASE_SCRIPT" 'spctl --assess --type exec -vv "$APP_PATH"'
   assert_file_fixed "release.sh assesses DMG with spctl --type open" "$RELEASE_SCRIPT" 'spctl --assess --type open --context context:primary-signature -vv "$DMG_PATH"'
+  assert_file_fixed "release.sh uses generate-dmg-dsstore.swift for DMG layout" "$RELEASE_SCRIPT" 'generate-dmg-dsstore.swift'
+  if grep -Eq 'osascript|tell application "Finder"' "$RELEASE_SCRIPT"; then
+    fail "release.sh does not depend on Finder AppleScript automation" "found osascript or Finder automation in release.sh"
+  else
+    pass "release.sh does not depend on Finder AppleScript automation"
+  fi
+
+  if [[ -x "$DSSTORE_GENERATOR" ]]; then
+    pass "generate-dmg-dsstore.swift exists and is executable"
+    assert_succeeds "generate-dmg-dsstore.swift --help exits 0" \
+      swift -module-cache-path "${TMP_DIR}/swift-module-cache" "$DSSTORE_GENERATOR" --help
+    assert_fails "generate-dmg-dsstore.swift rejects missing required arguments" \
+      swift -module-cache-path "${TMP_DIR}/swift-module-cache" "$DSSTORE_GENERATOR"
+    assert_fails "generate-dmg-dsstore.swift rejects invalid --window-bounds" \
+      swift -module-cache-path "${TMP_DIR}/swift-module-cache" "$DSSTORE_GENERATOR" \
+        --mount-point "$TMP_DIR" --volume-name "Maskerade" --background ".background/bg.tiff" --window-bounds "bad"
+    assert_fails "generate-dmg-dsstore.swift rejects invalid --icon format" \
+      swift -module-cache-path "${TMP_DIR}/swift-module-cache" "$DSSTORE_GENERATOR" \
+        --mount-point "$TMP_DIR" --volume-name "Maskerade" --background ".background/bg.tiff" --icon "missing-coords"
+
+    local mock_mount="${TMP_DIR}/mock-dsstore-mount"
+    mkdir -p "${mock_mount}/.background"
+    printf 'fake-tiff' > "${mock_mount}/.background/background.tiff"
+    assert_succeeds "generate-dmg-dsstore.swift writes .DS_Store headlessly" \
+      swift -module-cache-path "${TMP_DIR}/swift-module-cache" "$DSSTORE_GENERATOR" \
+        --mount-point "$mock_mount" \
+        --volume-name "Maskerade" \
+        --background ".background/background.tiff" \
+        --window-bounds "200,300,600,428" \
+        --icon-size 112 \
+        --text-size 13 \
+        --icon "Maskerade.app:165,228" \
+        --icon "Applications:435,228"
+    assert_succeeds "generated mock .DS_Store passes binary layout verification" \
+      verify_ds_store_file "${mock_mount}/.DS_Store"
+  else
+    fail "generate-dmg-dsstore.swift exists and is executable" "missing or not executable: ${DSSTORE_GENERATOR}"
+  fi
 
   local app_notary_line=""
   local dmg_create_line=""
@@ -368,7 +579,8 @@ run_packaging_smoke_test() {
     pass "release.sh builds and packages 9.9.9 (build 42) in ad-hoc mode"
   else
     fail "release.sh builds and packages 9.9.9 (build 42) in ad-hoc mode" \
-      "exit ${rc}; tail: $(tail -n 10 "$pkg_log" | tr '\n' ' ' | cut -c1-240)"
+      "exit ${rc}; last 25 lines of release.log:"
+    tail -n 25 "$pkg_log" | sed 's/^/      | /' >&2
     return
   fi
 
@@ -450,6 +662,30 @@ run_packaging_smoke_test() {
     assert_eq "Applications symlink points to /Applications" "$link_target" "/Applications"
   else
     fail "Applications symlink points to /Applications" "missing symlink: ${mounted_apps_link}"
+  fi
+
+  local mounted_bg_dir="${MOUNT_DIR}/.background"
+  local mounted_bg_file="${mounted_bg_dir}/background.tiff"
+  local mounted_ds_store="${MOUNT_DIR}/.DS_Store"
+
+  if [[ -f "$mounted_bg_file" && -s "$mounted_bg_file" ]]; then
+    pass "DMG background artwork exists inside mounted DMG"
+  else
+    fail "DMG background artwork exists inside mounted DMG" "missing or empty: ${mounted_bg_file}"
+  fi
+
+  if ls -ldO "$mounted_bg_dir" 2>/dev/null | grep -Fq "hidden"; then
+    pass ".background directory has hidden flag set"
+  else
+    fail ".background directory has hidden flag set" "flags: $(ls -ldO "$mounted_bg_dir" 2>&1 || true)"
+  fi
+
+  if [[ -f "$mounted_ds_store" && -s "$mounted_ds_store" ]]; then
+    pass ".DS_Store exists inside mounted DMG"
+    assert_succeeds "mounted DMG .DS_Store passes layout and bookmark resolution checks" \
+      verify_ds_store_file "$mounted_ds_store" "$mounted_bg_file"
+  else
+    fail ".DS_Store exists inside mounted DMG" "missing or empty: ${mounted_ds_store}"
   fi
 
   if [[ -f "$mounted_bin" ]]; then
