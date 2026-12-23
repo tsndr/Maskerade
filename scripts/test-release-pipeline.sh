@@ -576,6 +576,7 @@ run_workflow_contract_tests() {
   else
     pass "release.yml refuses to clobber existing GitHub Releases"
   fi
+  assert_file_fixed "release.yml titles GitHub Releases with the tag" "$release_yml" '--title "$TAG"'
   assert_file_fixed "release.yml unsets HOMEBREW_NO_AUTO_UPDATE before cask bump" "$release_yml" "unset HOMEBREW_NO_AUTO_UPDATE"
   assert_file_fixed "release.yml retries checking release URL reachability" "$release_yml" 'curl --fail --silent --show-error --location --head "$RELEASE_URL"'
   assert_file_fixed "release.yml passes HOMEBREW_GIT_NAME for cask bump" "$release_yml" "HOMEBREW_GIT_NAME:"

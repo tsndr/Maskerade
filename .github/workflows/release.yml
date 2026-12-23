@@ -314,7 +314,7 @@ jobs:
 
           gh release create "$TAG" "$DMG" "$SHA" \
             --target "$GITHUB_SHA" \
-            --title "Maskerade ${VERSION}" \
+            --title "$TAG" \
             --generate-notes
 
           echo "published=true" >> "$GITHUB_OUTPUT"
