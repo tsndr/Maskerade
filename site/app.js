@@ -18,6 +18,7 @@ import {
 
 const THEME_STORAGE_KEY = "maskerade-theme";
 const SAFE_ASSET_FILENAME_RE = /^[A-Za-z0-9._-]+$/;
+const VALID_HERO_BACKDROPS = new Set(["twilight", "daylight", "solar"]);
 const colorSchemeQuery = window.matchMedia
   ? window.matchMedia("(prefers-color-scheme: dark)")
   : { matches: true, addEventListener: null };
@@ -26,6 +27,7 @@ const state = {
   displayMode: "dual",
   wallpaperId: "twilight",
   customWallpaper: null,
+  studioMasked: true,
   splitPercent: 52,
 };
 
@@ -74,6 +76,9 @@ function initThemeSwitcher() {
 function initBeforeAfterSlider() {
   const frame = document.getElementById("compare-frame");
   const slider = document.getElementById("compare-slider");
+  const leftBadge = document.getElementById("compare-badge-left");
+  const rightBadge = document.getElementById("compare-badge-right");
+  const backdropButtons = Array.from(document.querySelectorAll("[data-hero-backdrop]"));
   if (!frame || !slider) {
     return;
   }
@@ -88,6 +93,12 @@ function initBeforeAfterSlider() {
       "aria-valuetext",
       `${rounded} percent unmasked, ${100 - rounded} percent masked`,
     );
+    if (leftBadge) {
+      leftBadge.classList.toggle("is-faded", clamped < 22);
+    }
+    if (rightBadge) {
+      rightBadge.classList.toggle("is-faded", clamped > 78);
+    }
   }
 
   function updateFromClientX(clientX) {
@@ -145,6 +156,19 @@ function initBeforeAfterSlider() {
     }
   });
 
+  for (const button of backdropButtons) {
+    button.addEventListener("click", () => {
+      const choice = button.dataset.heroBackdrop;
+      if (!VALID_HERO_BACKDROPS.has(choice)) {
+        return;
+      }
+      frame.dataset.heroWallpaper = choice;
+      for (const item of backdropButtons) {
+        item.setAttribute("aria-pressed", String(item === button));
+      }
+    });
+  }
+
   setPosition(state.splitPercent);
 }
 
@@ -186,17 +210,35 @@ function createCheckIcon() {
   return svg;
 }
 
+function createPauseIcon() {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.setAttribute("width", "10");
+  svg.setAttribute("height", "10");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "2.2");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("aria-hidden", "true");
+  const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  path.setAttribute("d", "M4.5 8h7");
+  svg.appendChild(path);
+  return svg;
+}
+
 function createMenuBarStrip(display) {
   const bar = document.createElement("div");
   bar.className = "preview-menubar";
 
   const left = document.createElement("div");
   left.className = "preview-bar-dots";
+  const dot = document.createElement("span");
+  dot.className = "preview-bar-dot";
   const pill1 = document.createElement("span");
   pill1.className = "preview-bar-pill preview-bar-pill-wide";
   const pill2 = document.createElement("span");
   pill2.className = "preview-bar-pill preview-bar-pill-sm";
-  left.append(pill1, pill2);
+  left.append(dot, pill1, pill2);
 
   const right = document.createElement("div");
   right.className = "preview-bar-dots";
@@ -223,6 +265,7 @@ function renderMultiDisplayStudio() {
   const filenameEl = document.getElementById("popover-filename");
   const sourcePillEl = document.getElementById("popover-source-pill");
   const listEl = document.getElementById("popover-display-list");
+  const maskStatusEl = document.getElementById("popover-mask-status");
   if (!stage || !thumb || !filenameEl || !listEl) {
     return;
   }
@@ -237,6 +280,11 @@ function renderMultiDisplayStudio() {
   filenameEl.textContent = wallpaper.filename;
   if (sourcePillEl) {
     sourcePillEl.textContent = wallpaper.id === "custom" ? "Local only" : "Built-in preset";
+  }
+  if (maskStatusEl) {
+    maskStatusEl.textContent = state.studioMasked
+      ? `Black bar + ${CORNER_RADIUS_PT} pt corners`
+      : "Unmasked desktop preview";
   }
 
   const isSingle = displays.length === 1;
@@ -258,7 +306,7 @@ function renderMultiDisplayStudio() {
     bezel.style.aspectRatio = `${display.width} / ${display.height}`;
 
     const screen = document.createElement("div");
-    screen.className = "preview-screen";
+    screen.className = state.studioMasked ? "preview-screen" : "preview-screen is-unmasked";
 
     const barHeightPct = geo.barPercent * 1.65;
     const minBarPx = display.hasNotch ? 15 : 12;
@@ -292,7 +340,9 @@ function renderMultiDisplayStudio() {
 
     const spec = document.createElement("p");
     spec.className = "preview-spec";
-    spec.textContent = `${geo.specLine} · ${CORNER_RADIUS_PT} pt corners`;
+    spec.textContent = state.studioMasked
+      ? `${geo.specLine} · ${CORNER_RADIUS_PT} pt corners`
+      : `${display.width}×${display.height} · Raw desktop`;
 
     meta.append(name, spec);
     monitor.appendChild(meta);
@@ -311,10 +361,10 @@ function renderMultiDisplayStudio() {
     info.append(rowTitle, rowSub);
 
     const status = document.createElement("span");
-    status.className = "status-dot";
+    status.className = state.studioMasked ? "status-dot" : "status-dot is-paused";
     status.setAttribute("role", "img");
-    status.setAttribute("aria-label", "Synced");
-    status.appendChild(createCheckIcon());
+    status.setAttribute("aria-label", state.studioMasked ? "Synced" : "Unmasked");
+    status.appendChild(state.studioMasked ? createCheckIcon() : createPauseIcon());
 
     row.append(info, status);
     listEl.appendChild(row);
@@ -360,6 +410,7 @@ function initMultiDisplayStudio() {
   const displayTabs = Array.from(document.querySelectorAll("[data-display-mode]"));
   const wallpaperTabs = Array.from(document.querySelectorAll("[data-wallpaper-id]"));
   const fileInput = document.getElementById("custom-wallpaper-input");
+  const maskToggle = document.getElementById("studio-mask-toggle");
 
   bindTablist(displayTabs, (tab) => {
     state.displayMode = tab.dataset.displayMode || "dual";
@@ -370,6 +421,14 @@ function initMultiDisplayStudio() {
     state.wallpaperId = tab.dataset.wallpaperId || "twilight";
     renderMultiDisplayStudio();
   });
+
+  if (maskToggle) {
+    maskToggle.addEventListener("click", () => {
+      state.studioMasked = !state.studioMasked;
+      maskToggle.setAttribute("aria-checked", String(state.studioMasked));
+      renderMultiDisplayStudio();
+    });
+  }
 
   if (fileInput) {
     fileInput.addEventListener("change", () => {
@@ -432,12 +491,15 @@ function initCopyButtons() {
         try {
           await navigator.clipboard.writeText(text);
           button.textContent = "Copied";
+          button.classList.add("is-copied");
         } catch {
           button.textContent = "Failed";
+          button.classList.remove("is-copied");
         }
       }
       resetTimer = window.setTimeout(() => {
         button.textContent = originalLabel;
+        button.classList.remove("is-copied");
         resetTimer = null;
       }, 1600);
     });

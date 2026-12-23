@@ -616,6 +616,8 @@ test("site static integrity checks", (t) => {
   );
 
   assert.match(html, /id="popover-source-pill">Built-in preset</, "Preset pill should default to Built-in preset");
+  assert.match(html, /id="studio-mask-toggle"[^>]*role="switch"/, "Studio mask toggle should use role=switch");
+  assert.match(html, /data-hero-backdrop="daylight"/, "Hero backdrop switcher should include daylight preset");
   assert.doesNotMatch(html, /—/, "Em dash found in site/index.html");
 });
 
