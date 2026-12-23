@@ -651,8 +651,18 @@ test("site stylesheet and app hygiene checks", () => {
   );
   assert.match(
     css,
+    /\.compare-before\s*\{[^}]*clip-path:\s*inset\(0 calc\(100% - var\(--split/s,
+    ".compare-before should clip to the left of the split",
+  );
+  assert.match(
+    css,
     /\.compare-after\s*\{[^}]*z-index:\s*2;/s,
     ".compare-after should stack above .compare-before",
+  );
+  assert.match(
+    css,
+    /\.compare-after\s+\.compare-wallpaper-surface\s*\{[^}]*clip-path:\s*inset\(var\(--menubar-h\) 0 0 0 round 16px\);/s,
+    ".compare-after wallpaper should clip directly below the menu bar with rounded corners",
   );
   assert.match(
     css,

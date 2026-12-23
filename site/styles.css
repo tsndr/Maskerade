@@ -497,6 +497,7 @@ button {
 .compare-before {
   z-index: 1;
   isolation: isolate;
+  clip-path: inset(0 calc(100% - var(--split, 52%)) 0 0);
 }
 
 .compare-after {
@@ -504,6 +505,10 @@ button {
   isolation: isolate;
   background: #000000;
   clip-path: inset(0 0 0 var(--split, 52%));
+}
+
+.compare-after .compare-wallpaper-surface {
+  clip-path: inset(var(--menubar-h) 0 0 0 round 16px);
 }
 
 .compare-wallpaper-surface {
@@ -542,15 +547,6 @@ button {
     radial-gradient(95% 85% at 52% 62%, rgba(167, 139, 250, 0.72) 0%, transparent 64%),
     radial-gradient(80% 70% at 18% 88%, rgba(56, 189, 248, 0.65) 0%, transparent 60%),
     linear-gradient(155deg, #fed7aa 0%, #fb7185 40%, #7c3aed 78%, #1e1b4b 100%);
-}
-
-.compare-mask-frame {
-  position: absolute;
-  inset: var(--menubar-h) 0 0 0;
-  z-index: 1;
-  border-radius: 16px;
-  box-shadow: 0 0 0 80px #000000;
-  pointer-events: none;
 }
 
 .sim-menubar {
@@ -1362,9 +1358,7 @@ button {
 
 /* Footer */
 .site-footer {
-  border-top: 1px solid var(--border);
-  padding: 28px 0 40px;
-  margin-top: 16px;
+  padding: 32px 0 40px;
 }
 
 .footer-inner {
