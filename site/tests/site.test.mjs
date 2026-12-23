@@ -1015,6 +1015,7 @@ test("initThemeSwitcher toggles between dark and light via single icon button an
     writable: true,
     value: {
       setItem: (k, v) => stored.set(k, v),
+      removeItem: (k) => stored.delete(k),
     },
   });
 
@@ -1035,7 +1036,7 @@ test("initThemeSwitcher toggles between dark and light via single icon button an
     assert.equal(rootDataset.themePref, "auto");
     assert.equal(buttonAttrs.get("aria-label"), "Switch to dark mode");
 
-    // Clicking toggles from light to dark and persists explicit preference.
+    // Clicking toggles from light (OS) to dark and persists explicit override.
     toggleButton.click();
     assert.equal(rootDataset.theme, "dark");
     assert.equal(rootDataset.themePref, "dark");
@@ -1050,12 +1051,21 @@ test("initThemeSwitcher toggles between dark and light via single icon button an
     assert.equal(rootDataset.theme, "dark");
     assert.equal(rootDataset.themePref, "dark");
 
-    // Clicking again toggles back to light.
+    // Clicking back to light (matching OS setting) deletes maskerade-theme and returns to auto.
     toggleButton.click();
     assert.equal(rootDataset.theme, "light");
-    assert.equal(rootDataset.themePref, "light");
+    assert.equal(rootDataset.themePref, "auto");
     assert.equal(buttonAttrs.get("aria-label"), "Switch to dark mode");
-    assert.equal(stored.get("maskerade-theme"), "light");
+    assert.equal(stored.has("maskerade-theme"), false);
+
+    // System preference changes take effect again once back in auto mode.
+    mediaQuery.matches = true;
+    for (const fn of mediaListeners) {
+      fn();
+    }
+    assert.equal(rootDataset.theme, "dark");
+    assert.equal(rootDataset.themePref, "auto");
+    assert.equal(buttonAttrs.get("aria-label"), "Switch to light mode");
   } finally {
     globalThis.document = prevDocument;
     globalThis.window = prevWindow;

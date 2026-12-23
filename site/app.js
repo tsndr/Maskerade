@@ -47,7 +47,11 @@ export function initThemeSwitcher() {
 
     if (persist) {
       try {
-        localStorage.setItem(THEME_STORAGE_KEY, validPref);
+        if (validPref === "auto") {
+          localStorage.removeItem(THEME_STORAGE_KEY);
+        } else {
+          localStorage.setItem(THEME_STORAGE_KEY, validPref);
+        }
       } catch {
         // Ignore storage errors in restricted browsing contexts.
       }
@@ -59,7 +63,9 @@ export function initThemeSwitcher() {
   if (toggleButton) {
     toggleButton.addEventListener("click", () => {
       const current = document.documentElement.dataset.theme === "light" ? "light" : "dark";
-      applyTheme(current === "dark" ? "light" : "dark", true);
+      const nextTheme = current === "dark" ? "light" : "dark";
+      const systemTheme = mediaQuery.matches ? "dark" : "light";
+      applyTheme(nextTheme === systemTheme ? "auto" : nextTheme, true);
     });
   }
 
