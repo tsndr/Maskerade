@@ -223,6 +223,7 @@ final class UpdateManagerTests: XCTestCase {
             installer: installer,
             currentVersionProvider: { AppVersionInfo(version: SemanticVersion(major: 1, minor: 0, patch: 0), build: 10) },
             autoUpdateEnabledProvider: { true },
+            isManagedByHomebrewProvider: { false },
             osVersionProvider: { OperatingSystemVersion(majorVersion: 26, minorVersion: 0, patchVersion: 0) },
             now: { clock.now },
             userDefaults: defaults,
@@ -258,6 +259,7 @@ final class UpdateManagerTests: XCTestCase {
             installer: MockUpdateInstaller(),
             currentVersionProvider: { AppVersionInfo(version: SemanticVersion(major: 1, minor: 0, patch: 0), build: 10) },
             autoUpdateEnabledProvider: { true },
+            isManagedByHomebrewProvider: { false },
             osVersionProvider: { OperatingSystemVersion(majorVersion: 26, minorVersion: 0, patchVersion: 0) },
             now: { clock.now },
             userDefaults: defaults,
@@ -302,6 +304,23 @@ final class UpdateManagerTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(50))
         XCTAssertEqual(disabledFlagFetcher.fetchCount, 0)
 
+        let homebrewFetcher = MockUpdateFetcher(manifest: manifest)
+        let homebrewManager = UpdateManager(
+            fetcher: homebrewFetcher,
+            verifier: MockUpdateVerifier(),
+            installer: MockUpdateInstaller(),
+            currentVersionProvider: { AppVersionInfo(version: SemanticVersion(major: 1, minor: 0, patch: 0), build: 10) },
+            autoUpdateEnabledProvider: { true },
+            isManagedByHomebrewProvider: { true },
+            userDefaults: defaults,
+            sleep: { _ in try await Task.sleep(for: .seconds(3600)) }
+        )
+        defer { homebrewManager.stop() }
+        homebrewManager.start()
+        homebrewManager.checkIfInvokedIntervalElapsed()
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(homebrewFetcher.fetchCount, 0)
+
         let placeholderFetcher = MockUpdateFetcher(manifest: manifest)
         let placeholderManager = UpdateManager(
             fetcher: placeholderFetcher,
@@ -309,6 +328,7 @@ final class UpdateManagerTests: XCTestCase {
             installer: MockUpdateInstaller(),
             currentVersionProvider: { AppVersionInfo(version: SemanticVersion(major: 0, minor: 0, patch: 0), build: 1) },
             autoUpdateEnabledProvider: { true },
+            isManagedByHomebrewProvider: { false },
             userDefaults: defaults,
             sleep: { _ in try await Task.sleep(for: .seconds(3600)) }
         )
@@ -325,6 +345,7 @@ final class UpdateManagerTests: XCTestCase {
             installer: MockUpdateInstaller(),
             currentVersionProvider: { AppVersionInfo(version: SemanticVersion(major: 1, minor: 0, patch: 0), build: 10) },
             autoUpdateEnabledProvider: { true },
+            isManagedByHomebrewProvider: { false },
             userDefaults: defaults,
             sleep: { _ in try await Task.sleep(for: .seconds(3600)) }
         )
@@ -347,6 +368,7 @@ final class UpdateManagerTests: XCTestCase {
             installer: MockUpdateInstaller(),
             currentVersionProvider: { AppVersionInfo(version: SemanticVersion(major: 1, minor: 0, patch: 0), build: 10) },
             autoUpdateEnabledProvider: { true },
+            isManagedByHomebrewProvider: { false },
             osVersionProvider: { OperatingSystemVersion(majorVersion: 26, minorVersion: 0, patchVersion: 0) },
             now: { clock.now },
             userDefaults: defaults,
@@ -381,6 +403,7 @@ final class UpdateManagerTests: XCTestCase {
             installer: MockUpdateInstaller(),
             currentVersionProvider: { AppVersionInfo(version: SemanticVersion(major: 1, minor: 0, patch: 0), build: 10) },
             autoUpdateEnabledProvider: { true },
+            isManagedByHomebrewProvider: { false },
             osVersionProvider: { OperatingSystemVersion(majorVersion: 26, minorVersion: 0, patchVersion: 0) },
             userDefaults: defaults
         )
@@ -404,6 +427,7 @@ final class UpdateManagerTests: XCTestCase {
             installer: installer,
             currentVersionProvider: { AppVersionInfo(version: SemanticVersion(major: 1, minor: 0, patch: 0), build: 10) },
             autoUpdateEnabledProvider: { true },
+            isManagedByHomebrewProvider: { false },
             osVersionProvider: { OperatingSystemVersion(majorVersion: 26, minorVersion: 0, patchVersion: 0) },
             userDefaults: defaults,
             terminateApp: { terminated = true }
@@ -435,6 +459,7 @@ final class UpdateManagerTests: XCTestCase {
             installer: installer,
             currentVersionProvider: { AppVersionInfo(version: SemanticVersion(major: 1, minor: 0, patch: 0), build: 10) },
             autoUpdateEnabledProvider: { true },
+            isManagedByHomebrewProvider: { false },
             osVersionProvider: { OperatingSystemVersion(majorVersion: 26, minorVersion: 0, patchVersion: 0) },
             userDefaults: defaults
         )
@@ -505,6 +530,62 @@ final class UpdateManagerTests: XCTestCase {
         manager.installAvailableUpdate()
         try await waitUntil { terminated }
         XCTAssertEqual(verifier.identityCheckCount, 1)
+    }
+
+    func testIsManagedByHomebrewCaskDetection() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("homebrew-detect-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let caskroom = root.appendingPathComponent("Caskroom/maskerade", isDirectory: true)
+        let fakeHome = root.appendingPathComponent("Home", isDirectory: true)
+        let systemApp = URL(fileURLWithPath: "/Applications/Maskerade.app", isDirectory: true)
+        let userApp = fakeHome.appendingPathComponent("Applications/Maskerade.app", isDirectory: true)
+        let desktopApp = fakeHome.appendingPathComponent("Desktop/Maskerade.app", isDirectory: true)
+
+        // No Caskroom metadata yet -> false.
+        XCTAssertFalse(
+            UpdateManager.isManagedByHomebrewCask(
+                appBundleURL: systemApp,
+                caskroomDirectories: [caskroom],
+                homeDirectoryURL: fakeHome
+            )
+        )
+
+        // Empty .metadata directory -> false.
+        let metadataDir = caskroom.appendingPathComponent(".metadata", isDirectory: true)
+        try fm.createDirectory(at: metadataDir, withIntermediateDirectories: true)
+        XCTAssertFalse(
+            UpdateManager.isManagedByHomebrewCask(
+                appBundleURL: systemApp,
+                caskroomDirectories: [caskroom],
+                homeDirectoryURL: fakeHome
+            )
+        )
+
+        // Populated .metadata/<version> -> true for /Applications and ~/Applications, false for ~/Desktop.
+        try fm.createDirectory(at: metadataDir.appendingPathComponent("1.3.0", isDirectory: true), withIntermediateDirectories: true)
+        XCTAssertTrue(
+            UpdateManager.isManagedByHomebrewCask(
+                appBundleURL: systemApp,
+                caskroomDirectories: [caskroom],
+                homeDirectoryURL: fakeHome
+            )
+        )
+        XCTAssertTrue(
+            UpdateManager.isManagedByHomebrewCask(
+                appBundleURL: userApp,
+                caskroomDirectories: [caskroom],
+                homeDirectoryURL: fakeHome
+            )
+        )
+        XCTAssertFalse(
+            UpdateManager.isManagedByHomebrewCask(
+                appBundleURL: desktopApp,
+                caskroomDirectories: [caskroom],
+                homeDirectoryURL: fakeHome
+            )
+        )
     }
 
     private func makeManifest(version: String, build: Int) -> UpdateManifest {

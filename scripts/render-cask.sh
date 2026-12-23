@@ -33,7 +33,6 @@ cask "maskerade" do
   desc "Blacked-out menu bars and rounded wallpaper corners across displays"
   homepage "https://github.com/tsndr/Maskerade"
 
-  auto_updates true
   depends_on macos: :tahoe
 
   app "Maskerade.app"

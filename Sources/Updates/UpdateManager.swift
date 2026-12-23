@@ -101,6 +101,7 @@ final class UpdateManager {
     private let installer: any UpdateInstalling
     private let currentVersionProvider: @Sendable () -> AppVersionInfo?
     private let autoUpdateEnabledProvider: @Sendable () -> Bool
+    private let isManagedByHomebrewProvider: @Sendable () -> Bool
     private let osVersionProvider: @Sendable () -> OperatingSystemVersion
     private let now: @Sendable () -> Date
     private let userDefaults: UserDefaults
@@ -125,6 +126,7 @@ final class UpdateManager {
         installer: any UpdateInstalling = UpdateInstaller(),
         currentVersionProvider: @Sendable @escaping () -> AppVersionInfo? = { AppVersionInfo.current() },
         autoUpdateEnabledProvider: @Sendable @escaping () -> Bool = { UpdateManager.isAutoUpdateEnabled() },
+        isManagedByHomebrewProvider: @Sendable @escaping () -> Bool = { UpdateManager.isManagedByHomebrewCask() },
         osVersionProvider: @Sendable @escaping () -> OperatingSystemVersion = {
             ProcessInfo.processInfo.operatingSystemVersion
         },
@@ -142,6 +144,7 @@ final class UpdateManager {
         self.installer = installer
         self.currentVersionProvider = currentVersionProvider
         self.autoUpdateEnabledProvider = autoUpdateEnabledProvider
+        self.isManagedByHomebrewProvider = isManagedByHomebrewProvider
         self.osVersionProvider = osVersionProvider
         self.now = now
         self.userDefaults = userDefaults
@@ -234,11 +237,12 @@ final class UpdateManager {
         guard case let .available(manifest) = state else { return }
 
         guard autoUpdateEnabledProvider(),
+              !isManagedByHomebrewProvider(),
               let currentVersion = currentVersionProvider(),
               !currentVersion.isPlaceholder
         else {
             state = .failed(
-                message: "Automatic installation is unavailable for local builds.",
+                message: "Automatic installation is unavailable for this installation.",
                 fallbackURL: manifest.releaseNotesURL
             )
             return
@@ -381,6 +385,69 @@ final class UpdateManager {
         }
     }
 
+    nonisolated static let defaultHomebrewCaskroomDirectories: [URL] = [
+        URL(fileURLWithPath: "/opt/homebrew/Caskroom/maskerade", isDirectory: true),
+        URL(fileURLWithPath: "/usr/local/Caskroom/maskerade", isDirectory: true),
+    ]
+
+    nonisolated static func isManagedByHomebrewCask(
+        appBundleURL: URL = Bundle.main.bundleURL,
+        caskroomDirectories: [URL] = UpdateManager.defaultHomebrewCaskroomDirectories,
+        homeDirectoryURL: URL = FileManager.default.homeDirectoryForCurrentUser,
+        fileManager: FileManager = .default
+    ) -> Bool {
+        let resolvedAppPath = appBundleURL.standardizedFileURL.resolvingSymlinksInPath().path
+        let appName = appBundleURL.lastPathComponent
+        let standardAppPaths: Set<String> = [
+            URL(fileURLWithPath: "/Applications", isDirectory: true)
+                .appendingPathComponent(appName, isDirectory: true)
+                .standardizedFileURL.path,
+            homeDirectoryURL
+                .appendingPathComponent("Applications", isDirectory: true)
+                .appendingPathComponent(appName, isDirectory: true)
+                .standardizedFileURL.path,
+        ]
+        let isInStandardApplications = standardAppPaths.contains(resolvedAppPath)
+
+        for caskroomDir in caskroomDirectories {
+            let metadataDir = caskroomDir.appendingPathComponent(".metadata", isDirectory: true)
+            var isDir: ObjCBool = false
+            guard fileManager.fileExists(atPath: metadataDir.path, isDirectory: &isDir),
+                  isDir.boolValue
+            else {
+                continue
+            }
+
+            let metadataEntries = (try? fileManager.contentsOfDirectory(
+                at: metadataDir,
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles]
+            )) ?? []
+            guard !metadataEntries.isEmpty else {
+                continue
+            }
+
+            if isInStandardApplications {
+                return true
+            }
+
+            // Also detect custom --appdir installs if a Caskroom version entry symlinks to this bundle.
+            let versionEntries = (try? fileManager.contentsOfDirectory(
+                at: caskroomDir,
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles]
+            )) ?? []
+            for entry in versionEntries {
+                let candidate = entry.appendingPathComponent(appName, isDirectory: true)
+                if candidate.resolvingSymlinksInPath().standardizedFileURL.path == resolvedAppPath {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
     nonisolated static func isAutoUpdateEnabled(in bundle: Bundle = .main) -> Bool {
         if let boolValue = bundle.object(forInfoDictionaryKey: autoUpdateEnabledInfoKey) as? Bool {
             return boolValue
@@ -397,7 +464,7 @@ final class UpdateManager {
     }
 
     private var hasBasicUpdateEligibility: Bool {
-        guard autoUpdateEnabledProvider() else {
+        guard autoUpdateEnabledProvider(), !isManagedByHomebrewProvider() else {
             return false
         }
         guard let currentVersion = currentVersionProvider(), !currentVersion.isPlaceholder else {

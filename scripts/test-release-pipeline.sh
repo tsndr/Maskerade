@@ -372,7 +372,11 @@ run_render_cask_tests() {
   assert_file_fixed "sha256 stanza matches input" "$cask_plain" "sha256 \"${valid_sha}\""
   assert_file_regex "GitHub release DMG URL stanza present" "$cask_plain" \
     '^[[:space:]]*url[[:space:]]+"https://github\.com/[^/]+/[Mm]askerade/releases/download/v(#\{version\}|1\.2\.3)/Maskerade-(#\{version\}|1\.2\.3)\.dmg"([[:space:]]*$|,)'
-  assert_file_fixed "auto_updates true stanza present" "$cask_plain" 'auto_updates true'
+  if grep -Fq "auto_updates true" "$cask_plain"; then
+    fail "cask omits auto_updates true so brew upgrade manages updates" "found auto_updates true"
+  else
+    pass "cask omits auto_updates true so brew upgrade manages updates"
+  fi
   assert_file_regex "depends_on macos: :tahoe stanza present" "$cask_plain" \
     '^[[:space:]]*depends_on[[:space:]]+macos:[[:space:]]+(">= :tahoe"|:tahoe)[[:space:]]*$'
   assert_file_fixed 'app "Maskerade.app" stanza present' "$cask_plain" 'app "Maskerade.app"'
