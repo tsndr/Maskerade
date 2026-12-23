@@ -86,8 +86,8 @@
 
         <nav class="site-nav" aria-label="Primary">
           <a href="#features">Why Maskerade</a>
-          <a href="#how-it-works">How It Works</a>
           <a href="#install">Install</a>
+          <a href="#homebrew-cask">Homebrew</a>
         </nav>
 
         <div class="header-actions">
@@ -577,87 +577,7 @@
         </div>
       </section>
 
-      <section id="how-it-works" class="section">
-        <div class="container">
-          <div class="section-header">
-            <p class="eyebrow">How It Works</p>
-            <h2 class="section-title">Native wallpapers. Never a floating overlay.</h2>
-            <p class="section-lead">
-              Overlay bars glitch in Mission Control, screen recordings, and full-screen Spaces.
-              Maskerade renders crisp, native per-display wallpapers in four fast steps.
-            </p>
-          </div>
-
-          <ol class="pipeline-grid">
-            <li class="pipeline-step">
-              <div class="step-head">
-                <span class="step-num">01</span>
-                <span class="step-connector" aria-hidden="true"></span>
-              </div>
-              <h3>Inspect</h3>
-              <p>
-                Queries <code>NSScreen</code>, Quartz menu bar windows, and display UUIDs to measure
-                every active or inactive screen.
-              </p>
-            </li>
-            <li class="pipeline-step">
-              <div class="step-head">
-                <span class="step-num">02</span>
-                <span class="step-connector" aria-hidden="true"></span>
-              </div>
-              <h3>Render</h3>
-              <p>
-                Decodes the source image via <code>ImageIO</code>, aspect-fills beneath the black
-                bar, and masks all four continuous corners.
-              </p>
-            </li>
-            <li class="pipeline-step">
-              <div class="step-head">
-                <span class="step-num">03</span>
-                <span class="step-connector" aria-hidden="true"></span>
-              </div>
-              <h3>Cache</h3>
-              <p>
-                Stores rendered files keyed by SHA-256 hash and geometry under Application Support
-                so reconnects are instant.
-              </p>
-            </li>
-            <li class="pipeline-step">
-              <div class="step-head">
-                <span class="step-num">04</span>
-              </div>
-              <h3>Apply</h3>
-              <p>
-                Atomically updates all Spaces in macOS's wallpaper store in one pass, with automatic
-                <code>NSWorkspace</code> fallback.
-              </p>
-            </li>
-          </ol>
-
-          <div class="trust-callout">
-            <div class="trust-icon" aria-hidden="true">
-              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                <circle cx="12" cy="12" r="9.5" />
-                <path d="M12 8h.01M11 12h1v4h1" />
-              </svg>
-            </div>
-            <div class="trust-copy">
-              <h3>Why Maskerade runs non-sandboxed</h3>
-              <p>
-                macOS only exposes multi-Space wallpaper assignment via
-                <code>com.apple.wallpaper/Store/Index.plist</code>. Maskerade saves a one-time
-                backup to <code>Application Support/Maskerade/Backups/Index.plist.bak</code>,
-                preserves lock-screen entries, falls back to
-                <code>NSWorkspace.setDesktopImageURL</code> on schema changes, and never sends data
-                off your Mac. Clearing <code>WallpaperAgent</code> caches may trigger a one-time
-                permission prompt; even if declined, cache-busted filenames keep updates working.
-              </p>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <section id="install" class="section section-banded">
+      <section id="install" class="section">
         <div class="container">
           <div class="section-header">
             <p class="eyebrow">Install</p>

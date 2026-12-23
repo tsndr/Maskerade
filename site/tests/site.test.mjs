@@ -591,6 +591,8 @@ test("site static integrity checks", (t) => {
   assert.match(html, /\brole\s*=\s*["']slider["']/i, 'Missing role="slider"');
   assert.doesNotMatch(html, /id="preview"/, "Interactive preview section should be removed");
   assert.doesNotMatch(html, /href="#preview"/, "Nav should not link to removed #preview section");
+  assert.doesNotMatch(html, /id="how-it-works"/, "How It Works section should be removed");
+  assert.doesNotMatch(html, /href="#how-it-works"/, "Nav should not link to removed #how-it-works section");
 
   assert.doesNotMatch(html, /<p\b[^>]*\bstyle\s*=/i, "Inline style attribute found on <p> element");
   assert.match(
@@ -747,6 +749,8 @@ test("site stylesheet and app hygiene checks", () => {
   );
   assert.doesNotMatch(css, /\.studio-card\b/, "Removed studio CSS should not remain");
   assert.doesNotMatch(css, /\.preview-stage\b/, "Removed preview stage CSS should not remain");
+  assert.doesNotMatch(css, /\.pipeline-grid\b/, "Removed How It Works CSS should not remain");
+  assert.doesNotMatch(css, /\.trust-callout\b/, "Removed trust callout CSS should not remain");
   assert.match(
     css,
     /\.source-details-body\s+p\s*\{[^}]*overflow-wrap:\s*anywhere;/s,

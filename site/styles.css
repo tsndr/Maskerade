@@ -1069,105 +1069,6 @@ button {
   max-width: 52ch;
 }
 
-/* How It Works */
-.pipeline-grid {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 16px;
-}
-
-.pipeline-step {
-  position: relative;
-  padding: 22px;
-  border-radius: var(--radius-lg);
-  background: var(--bg-card);
-  border: 1px solid var(--border);
-  box-shadow: var(--card-highlight);
-}
-
-.step-head {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin-bottom: 14px;
-}
-
-.step-num {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 30px;
-  height: 26px;
-  padding: 0 8px;
-  border-radius: 999px;
-  font-family: var(--font-mono);
-  font-size: 12px;
-  font-weight: 700;
-  color: var(--accent-indigo);
-  background: var(--bg-subtle);
-  border: 1px solid var(--border);
-}
-
-.step-connector {
-  flex: 1;
-  height: 1px;
-  background: linear-gradient(90deg, var(--border-strong), transparent);
-}
-
-.pipeline-step h3 {
-  margin: 0 0 8px;
-  font-size: 16px;
-  letter-spacing: -0.015em;
-}
-
-.pipeline-step p {
-  margin: 0;
-  font-size: 14px;
-  color: var(--text-secondary);
-}
-
-.trust-callout {
-  display: flex;
-  align-items: flex-start;
-  gap: 16px;
-  margin-top: 20px;
-  padding: 22px 24px;
-  border-radius: var(--radius-lg);
-  background: var(--bg-card);
-  border: 1px solid var(--border);
-  border-left: 3px solid var(--accent-blue);
-  box-shadow: var(--card-highlight);
-}
-
-.trust-icon {
-  flex-shrink: 0;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 36px;
-  height: 36px;
-  border-radius: 10px;
-  background: var(--bg-subtle);
-  color: var(--accent-blue);
-  border: 1px solid var(--border);
-}
-
-.trust-callout h3 {
-  margin: 0 0 6px;
-  font-size: 15.5px;
-}
-
-.trust-callout p {
-  margin: 0;
-  font-size: 14px;
-  line-height: 1.65;
-  color: var(--text-secondary);
-  overflow-wrap: anywhere;
-}
-
 /* Install */
 .install-card {
   display: grid;
@@ -1230,6 +1131,7 @@ button {
 
 .homebrew-card {
   margin-top: 16px;
+  scroll-margin-top: 84px;
   box-shadow: var(--card-highlight);
 }
 
@@ -1450,6 +1352,7 @@ button {
 /* Footer */
 .site-footer {
   padding: 32px 0 40px;
+  border-top: 1px solid var(--border);
 }
 
 .footer-inner {
@@ -1496,10 +1399,6 @@ button {
   .feature-card,
   .feature-card-wide {
     grid-column: span 6;
-  }
-
-  .pipeline-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
   .install-card {
@@ -1595,14 +1494,6 @@ button {
     position: static;
     display: inline-block;
     margin-bottom: 12px;
-  }
-
-  .pipeline-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .step-connector {
-    display: none;
   }
 }
 
