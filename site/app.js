@@ -18,29 +18,31 @@ import {
 const THEME_STORAGE_KEY = "maskerade-theme";
 const SAFE_ASSET_FILENAME_RE = /^[A-Za-z0-9._-]+$/;
 const VALID_HERO_BACKDROPS = new Set(["twilight", "daylight", "solar"]);
-const colorSchemeQuery =
-  typeof window !== "undefined" && window.matchMedia
-    ? window.matchMedia("(prefers-color-scheme: dark)")
-    : { matches: true, addEventListener: null };
 
 const state = {
   splitPercent: 52,
 };
 
-function initThemeSwitcher() {
-  const buttons = Array.from(document.querySelectorAll("[data-theme-option]"));
+export function initThemeSwitcher() {
+  const toggleButton = document.querySelector("[data-theme-toggle]");
+  const mediaQuery =
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(prefers-color-scheme: dark)")
+      : { matches: true, addEventListener: null };
 
   function applyTheme(preference, persist) {
     const validPref =
       preference === "light" || preference === "dark" || preference === "auto"
         ? preference
         : "auto";
-    const resolved = resolveTheme(validPref, Boolean(colorSchemeQuery.matches));
+    const resolved = resolveTheme(validPref, Boolean(mediaQuery.matches));
     document.documentElement.dataset.themePref = validPref;
     document.documentElement.dataset.theme = resolved;
 
-    for (const button of buttons) {
-      button.setAttribute("aria-pressed", String(button.dataset.themeOption === validPref));
+    if (toggleButton) {
+      const nextLabel = resolved === "dark" ? "Switch to light mode" : "Switch to dark mode";
+      toggleButton.setAttribute("aria-label", nextLabel);
+      toggleButton.setAttribute("title", nextLabel);
     }
 
     if (persist) {
@@ -54,14 +56,15 @@ function initThemeSwitcher() {
 
   applyTheme(document.documentElement.dataset.themePref || "auto", false);
 
-  for (const button of buttons) {
-    button.addEventListener("click", () => {
-      applyTheme(button.dataset.themeOption, true);
+  if (toggleButton) {
+    toggleButton.addEventListener("click", () => {
+      const current = document.documentElement.dataset.theme === "light" ? "light" : "dark";
+      applyTheme(current === "dark" ? "light" : "dark", true);
     });
   }
 
-  if (typeof colorSchemeQuery.addEventListener === "function") {
-    colorSchemeQuery.addEventListener("change", () => {
+  if (typeof mediaQuery.addEventListener === "function") {
+    mediaQuery.addEventListener("change", () => {
       if ((document.documentElement.dataset.themePref || "auto") === "auto") {
         applyTheme("auto", false);
       }

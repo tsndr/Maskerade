@@ -45,7 +45,7 @@ import {
   formatHomebrewStarProgress,
 } from "../lib/repo-stats.js";
 
-import { initBeforeAfterSlider } from "../app.js";
+import { initBeforeAfterSlider, initThemeSwitcher } from "../app.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SITE_DIR = path.resolve(__dirname, "..");
@@ -642,6 +642,12 @@ test("site static integrity checks", (t) => {
   assert.match(html, /Star on GitHub/, "Landing copy should include Star on GitHub CTA");
   assert.match(html, /class="maker-note"/, "Missing cozy maker note");
   assert.match(html, /data-hero-mood="twilight"/, "Hero should declare initial ambient mood");
+  assert.match(html, /\bdata-theme-toggle\b/, "Header should render single icon theme toggle");
+  assert.doesNotMatch(
+    html,
+    /\bdata-theme-option\b/,
+    "Multi-button theme switcher should be replaced by single icon toggle",
+  );
   assert.doesNotMatch(html, /—/, "Em dash found in site/index.html");
 });
 
@@ -795,6 +801,9 @@ test("site stylesheet and app hygiene checks", () => {
   assert.match(appJs, /data-star-count/, "app.js should sync data-star-count");
   assert.match(appJs, /data-homebrew-badge/, "app.js should sync data-homebrew-badge");
   assert.match(appJs, /dataset\.heroMood/, "app.js should sync hero ambient mood with backdrop");
+  assert.match(css, /\.theme-toggle\s*\{/, "Missing .theme-toggle icon button styles");
+  assert.doesNotMatch(css, /\.theme-switch\b/, "Removed .theme-switch CSS should not remain");
+  assert.doesNotMatch(css, /\.theme-btn\b/, "Removed .theme-btn CSS should not remain");
   assert.doesNotMatch(css, /—/, "Em dash found in site/styles.css");
   assert.doesNotMatch(appJs, /—/, "Em dash found in site/app.js");
   assert.doesNotMatch(repoStatsJs, /—/, "Em dash found in site/lib/repo-stats.js");
@@ -956,5 +965,104 @@ test("initBeforeAfterSlider keeps ew-resize drag class active only while draggin
   } finally {
     globalThis.document = prevDocument;
     globalThis.window = prevWindow;
+  }
+});
+
+test("initThemeSwitcher toggles between dark and light via single icon button and tracks system auto mode", () => {
+  const listeners = new Map();
+  const mediaListeners = [];
+  const buttonAttrs = new Map();
+  const stored = new Map();
+
+  const toggleButton = {
+    setAttribute: (k, v) => buttonAttrs.set(k, v),
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) {
+        listeners.set(type, []);
+      }
+      listeners.get(type).push(fn);
+    },
+    click() {
+      for (const fn of listeners.get("click") || []) {
+        fn();
+      }
+    },
+  };
+
+  const mediaQuery = {
+    matches: true,
+    addEventListener(type, fn) {
+      if (type === "change") {
+        mediaListeners.push(fn);
+      }
+    },
+  };
+
+  const rootDataset = { themePref: "auto", theme: "dark" };
+  const prevDocument = globalThis.document;
+  const prevWindow = globalThis.window;
+  const prevLocalStorageDesc = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+
+  globalThis.document = {
+    documentElement: { dataset: rootDataset },
+    querySelector: (selector) => (selector === "[data-theme-toggle]" ? toggleButton : null),
+  };
+  globalThis.window = {
+    matchMedia: () => mediaQuery,
+  };
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    writable: true,
+    value: {
+      setItem: (k, v) => stored.set(k, v),
+    },
+  });
+
+  try {
+    initThemeSwitcher();
+    assert.equal(rootDataset.theme, "dark");
+    assert.equal(rootDataset.themePref, "auto");
+    assert.equal(buttonAttrs.get("aria-label"), "Switch to light mode");
+    assert.equal(buttonAttrs.get("title"), "Switch to light mode");
+    assert.equal(stored.size, 0);
+
+    // System preference change updates resolved theme while in auto mode.
+    mediaQuery.matches = false;
+    for (const fn of mediaListeners) {
+      fn();
+    }
+    assert.equal(rootDataset.theme, "light");
+    assert.equal(rootDataset.themePref, "auto");
+    assert.equal(buttonAttrs.get("aria-label"), "Switch to dark mode");
+
+    // Clicking toggles from light to dark and persists explicit preference.
+    toggleButton.click();
+    assert.equal(rootDataset.theme, "dark");
+    assert.equal(rootDataset.themePref, "dark");
+    assert.equal(buttonAttrs.get("aria-label"), "Switch to light mode");
+    assert.equal(stored.get("maskerade-theme"), "dark");
+
+    // System preference change does not override explicit user selection.
+    mediaQuery.matches = false;
+    for (const fn of mediaListeners) {
+      fn();
+    }
+    assert.equal(rootDataset.theme, "dark");
+    assert.equal(rootDataset.themePref, "dark");
+
+    // Clicking again toggles back to light.
+    toggleButton.click();
+    assert.equal(rootDataset.theme, "light");
+    assert.equal(rootDataset.themePref, "light");
+    assert.equal(buttonAttrs.get("aria-label"), "Switch to dark mode");
+    assert.equal(stored.get("maskerade-theme"), "light");
+  } finally {
+    globalThis.document = prevDocument;
+    globalThis.window = prevWindow;
+    if (prevLocalStorageDesc) {
+      Object.defineProperty(globalThis, "localStorage", prevLocalStorageDesc);
+    } else {
+      delete globalThis.localStorage;
+    }
   }
 });

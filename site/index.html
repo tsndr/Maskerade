@@ -91,17 +91,43 @@
         </nav>
 
         <div class="header-actions">
-          <div class="theme-switch" role="group" aria-label="Color theme">
-            <button type="button" class="theme-btn" data-theme-option="auto" aria-pressed="true">
-              Auto
-            </button>
-            <button type="button" class="theme-btn" data-theme-option="light" aria-pressed="false">
-              Light
-            </button>
-            <button type="button" class="theme-btn" data-theme-option="dark" aria-pressed="false">
-              Dark
-            </button>
-          </div>
+          <button
+            type="button"
+            class="theme-toggle"
+            data-theme-toggle
+            aria-label="Switch to light mode"
+            title="Switch to light mode"
+          >
+            <svg
+              class="theme-icon theme-icon-sun"
+              viewBox="0 0 20 20"
+              width="16"
+              height="16"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.65"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <circle cx="10" cy="10" r="3.5" />
+              <path d="M10 2.25v1.5M10 16.25v1.5M2.25 10h1.5M16.25 10h1.5M4.52 4.52l1.06 1.06M14.42 14.42l1.06 1.06M15.48 4.52l-1.06 1.06M5.58 14.42l-1.06 1.06" />
+            </svg>
+            <svg
+              class="theme-icon theme-icon-moon"
+              viewBox="0 0 20 20"
+              width="16"
+              height="16"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.65"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M16.5 11.8A6.75 6.75 0 0 1 8.2 3.5a6.75 6.75 0 1 0 8.3 8.3Z" />
+            </svg>
+          </button>
           <a
             class="btn btn-secondary btn-sm header-star-btn"
             href="https://github.com/tsndr/Maskerade"
