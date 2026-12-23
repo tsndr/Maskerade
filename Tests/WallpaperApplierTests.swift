@@ -209,6 +209,7 @@ final class WallpaperApplierTests: XCTestCase {
 
         try await applier.restoreBackup()
 
+        XCTAssertFalse(applier.hasBackup)
         XCTAssertTrue(try store.isInSync(assignments: ["UUID-A": originalURL]))
         XCTAssertEqual(clearedDirs.withLock { $0 }, [cacheDir])
         XCTAssertEqual(restartCount.withLock { $0 }, 1)

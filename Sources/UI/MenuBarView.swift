@@ -98,10 +98,26 @@ struct MenuBarView: View {
 
                 Spacer(minLength: 4)
 
-                Button("Choose…") {
-                    openWallpaperPicker()
+                HStack(spacing: 6) {
+                    if coordinator.canReset {
+                        Button("Reset") {
+                            coordinator.resetWallpapers()
+                        }
+                        .controlSize(.small)
+                        .disabled(coordinator.isSyncing)
+                        .help(
+                            coordinator.hasBackup
+                                ? "Restore original wallpapers and clear the selected image."
+                                : "Clear the selected wallpaper."
+                        )
+                    }
+
+                    Button("Choose…") {
+                        openWallpaperPicker()
+                    }
+                    .controlSize(.small)
                 }
-                .controlSize(.small)
+                .fixedSize()
             }
         }
     }

@@ -51,6 +51,10 @@ final class WallpaperCoordinator {
         set { hideMenuBarIcon = !newValue }
     }
 
+    var canReset: Bool {
+        sourceWallpaper != nil || hasBackup
+    }
+
     var appVersionString: String {
         if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
            !version.isEmpty
@@ -71,6 +75,7 @@ final class WallpaperCoordinator {
     private var syncGeneration: Int = 0
     private var activeSyncTask: Task<Void, Never>?
     private var selectSourceTask: Task<Void, Never>?
+    private var restoreTask: Task<Void, Never>?
     private var previewTask: Task<Void, Never>?
     private var pruneTask: Task<Void, Never>?
     private var isOpeningPanel: Bool = false
@@ -181,6 +186,8 @@ final class WallpaperCoordinator {
         activeSyncTask = nil
         selectSourceTask?.cancel()
         selectSourceTask = nil
+        restoreTask?.cancel()
+        restoreTask = nil
         previewTask?.cancel()
         previewTask = nil
         pruneTask?.cancel()
@@ -204,8 +211,18 @@ final class WallpaperCoordinator {
         displays = normalizeDisplays(displayInspector.connectedDisplays()).uiDisplays
     }
 
+    func resetWallpapers() {
+        guard restoreTask == nil, !isSyncing else { return }
+        restoreTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.restoreTask = nil }
+            await self.restoreOriginalWallpapers()
+        }
+    }
+
     func restoreOriginalWallpapers() async {
         syncGeneration += 1
+        let generation = syncGeneration
         activeSyncTask?.cancel()
         activeSyncTask = nil
         selectSourceTask?.cancel()
@@ -217,7 +234,21 @@ final class WallpaperCoordinator {
 
         isSyncing = true
         statusMessage = nil
-        defer { isSyncing = false }
+        // Clear selection before awaiting restore so concurrent display events cannot re-apply it.
+        sourceWallpaper = nil
+        previewImage = nil
+        displayStates = Dictionary(
+            displays.map { ($0.uuid, .idle) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        isFallbackMode = false
+        saveUpscaledFlags([:])
+
+        defer {
+            if generation == syncGeneration {
+                isSyncing = false
+            }
+        }
 
         var restoreError: Error?
         if applier.hasBackup {
@@ -228,6 +259,8 @@ final class WallpaperCoordinator {
             }
         }
 
+        guard generation == syncGeneration else { return }
+
         do {
             try sourceStore.clearSource()
         } catch {
@@ -236,14 +269,6 @@ final class WallpaperCoordinator {
             }
         }
 
-        sourceWallpaper = nil
-        previewImage = nil
-        displayStates = Dictionary(
-            displays.map { ($0.uuid, .idle) },
-            uniquingKeysWith: { first, _ in first }
-        )
-        isFallbackMode = false
-        saveUpscaledFlags([:])
         hasBackup = applier.hasBackup
 
         if let restoreError {
@@ -366,6 +391,7 @@ final class WallpaperCoordinator {
     }
 
     func selectSource(url: URL) {
+        syncGeneration += 1
         selectSourceTask?.cancel()
         activeSyncTask?.cancel()
         activeSyncTask = nil

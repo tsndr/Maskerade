@@ -114,17 +114,19 @@ struct IndexPlistStore: Sendable {
             }
         }
 
-        if assignments.count == 1,
-           let targetURL = assignments.values.first,
-           root["AllSpacesAndDisplays"] is NSMutableDictionary
-        {
-            let allSpacesDesktop = try Self.makeDesktopDictionary(for: targetURL, timestamp: now)
-            try Self.setDesktop(
-                allSpacesDesktop,
-                forKey: "AllSpacesAndDisplays",
-                in: root,
-                template: systemDefault
-            )
+        if root["AllSpacesAndDisplays"] is NSMutableDictionary {
+            if assignments.count == 1, let targetURL = assignments.values.first {
+                let allSpacesDesktop = try Self.makeDesktopDictionary(for: targetURL, timestamp: now)
+                try Self.setDesktop(
+                    allSpacesDesktop,
+                    forKey: "AllSpacesAndDisplays",
+                    in: root,
+                    template: systemDefault
+                )
+            } else if assignments.count > 1 {
+                // Demote global desktop override so per-display entries take effect immediately.
+                try Self.demoteAllSpacesToIdleOnly(in: root, template: systemDefault)
+            }
         }
 
         let outputData: Data
@@ -176,6 +178,11 @@ struct IndexPlistStore: Sendable {
             withIntermediateDirectories: true
         )
         try data.write(to: plistURL, options: .atomic)
+
+        // Remove backup only after restoring succeeds so a future apply captures fresh state.
+        for candidate in [backupURL, legacyBackupURL] where fm.fileExists(atPath: candidate.path) {
+            try? fm.removeItem(at: candidate)
+        }
     }
 
     private func isInSync(root: NSDictionary, assignments: [String: URL]) throws -> Bool {
@@ -211,12 +218,19 @@ struct IndexPlistStore: Sendable {
             }
         }
 
-        if assignments.count == 1,
-           let targetURL = assignments.values.first,
-           let allSpacesEntry = root["AllSpacesAndDisplays"] as? NSDictionary,
-           !Self.urlsMatch(Self.extractImageURLString(from: allSpacesEntry), targetURL: targetURL)
-        {
-            return false
+        if let allSpacesEntry = root["AllSpacesAndDisplays"] as? NSDictionary {
+            if assignments.count == 1, let targetURL = assignments.values.first {
+                if !Self.urlsMatch(Self.extractImageURLString(from: allSpacesEntry), targetURL: targetURL) {
+                    return false
+                }
+            } else if assignments.count > 1 {
+                if (allSpacesEntry["Type"] as? String) != "idle"
+                    || allSpacesEntry["Desktop"] != nil
+                    || allSpacesEntry["Linked"] != nil
+                {
+                    return false
+                }
+            }
         }
 
         return true
@@ -273,6 +287,35 @@ struct IndexPlistStore: Sendable {
         }
 
         // Convert "linked" entries to "individual" while preserving the active linked lock screen.
+        try preserveIdlePayload(in: entry, template: template)
+        entry.removeObject(forKey: "Linked")
+        entry["Type"] = "individual"
+        entry["Desktop"] = desktop
+    }
+
+    private static func demoteAllSpacesToIdleOnly(
+        in root: NSMutableDictionary,
+        template: NSDictionary
+    ) throws {
+        guard let entry = root["AllSpacesAndDisplays"] as? NSMutableDictionary else {
+            return
+        }
+
+        try preserveIdlePayload(in: entry, template: template)
+        entry.removeObject(forKey: "Linked")
+        entry.removeObject(forKey: "Desktop")
+
+        if entry["Idle"] != nil {
+            entry["Type"] = "idle"
+        } else {
+            root.removeObject(forKey: "AllSpacesAndDisplays")
+        }
+    }
+
+    private static func preserveIdlePayload(
+        in entry: NSMutableDictionary,
+        template: NSDictionary
+    ) throws {
         if (entry["Type"] as? String) == "linked",
            let linked = entry["Linked"] as? NSDictionary
         {
@@ -286,9 +329,6 @@ struct IndexPlistStore: Sendable {
                 entry["Idle"] = try deepMutableCopy(of: templateLinked)
             }
         }
-        entry.removeObject(forKey: "Linked")
-        entry["Type"] = "individual"
-        entry["Desktop"] = desktop
     }
 
     private static func deepMutableCopy(of dict: NSDictionary) throws -> NSMutableDictionary {

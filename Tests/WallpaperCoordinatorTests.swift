@@ -868,6 +868,7 @@ final class WallpaperCoordinatorTests: XCTestCase {
         let source = try await seedStoredSource(in: harness)
         await harness.coordinator.reconcile(force: false)
         XCTAssertTrue(harness.coordinator.hasBackup)
+        XCTAssertTrue(harness.coordinator.canReset)
         XCTAssertEqual(harness.coordinator.sourceWallpaper, source)
         XCTAssertNotNil(harness.userDefaults.object(forKey: WallpaperCoordinator.upscaledFlagsKey))
 
@@ -879,6 +880,7 @@ final class WallpaperCoordinatorTests: XCTestCase {
         XCTAssertNil(harness.coordinator.previewImage)
         XCTAssertEqual(harness.coordinator.displayStates[display.uuid], .idle)
         XCTAssertFalse(harness.coordinator.hasBackup)
+        XCTAssertFalse(harness.coordinator.canReset)
         XCTAssertFalse(harness.coordinator.isFallbackMode)
         XCTAssertFalse(harness.coordinator.isSyncing)
         XCTAssertNil(harness.coordinator.statusMessage)
@@ -892,6 +894,7 @@ final class WallpaperCoordinatorTests: XCTestCase {
         _ = try await seedStoredSource(in: harness, fileName: "second.png")
         await harness.coordinator.reconcile(force: false)
         XCTAssertTrue(harness.coordinator.isFallbackMode)
+        XCTAssertTrue(harness.coordinator.canReset)
 
         harness.coordinator.clearWallpaper()
 
@@ -904,16 +907,48 @@ final class WallpaperCoordinatorTests: XCTestCase {
         XCTAssertFalse(harness.coordinator.isSyncing)
         XCTAssertNil(harness.coordinator.statusMessage)
         XCTAssertNil(harness.userDefaults.object(forKey: WallpaperCoordinator.upscaledFlagsKey))
+        // Backup still exists on disk, so Reset stays available to restore original wallpapers.
+        XCTAssertTrue(harness.coordinator.canReset)
 
-        // Restore failure surfaces status message while still clearing syncing state.
+        // Restore failure surfaces status message while keeping backup and canReset available.
         harness.applier.configure(hasBackup: true, restoreError: .some(MockTestError("Backup corrupted")))
         await harness.coordinator.restoreOriginalWallpapers()
         XCTAssertEqual(harness.applier.restoreCalls, 2)
         XCTAssertFalse(harness.coordinator.isSyncing)
+        XCTAssertTrue(harness.coordinator.hasBackup)
+        XCTAssertTrue(harness.coordinator.canReset)
         XCTAssertEqual(
             harness.coordinator.statusMessage,
             "Could not restore original wallpapers: Backup corrupted"
         )
+    }
+
+    @MainActor
+    func testResetWallpapersRestoresAndUpdatesCanReset() async throws {
+        let display = makeDisplay(id: 1, uuid: "DISP-MAIN")
+        let harness = try makeHarness(displays: [display])
+        defer { harness.cleanup() }
+
+        XCTAssertFalse(harness.coordinator.canReset)
+
+        harness.applier.configure(setsBackupOnApply: true)
+        _ = try await seedStoredSource(in: harness)
+        await harness.coordinator.reconcile(force: false)
+        XCTAssertTrue(harness.coordinator.canReset)
+
+        harness.coordinator.resetWallpapers()
+        harness.coordinator.resetWallpapers()
+
+        let didReset = await waitUntil {
+            !harness.coordinator.isSyncing
+                && !harness.coordinator.canReset
+                && harness.applier.restoreCalls == 1
+        }
+        XCTAssertTrue(didReset)
+        XCTAssertNil(harness.coordinator.sourceWallpaper)
+        XCTAssertFalse(harness.coordinator.hasBackup)
+        XCTAssertEqual(harness.coordinator.displayStates[display.uuid], .idle)
+        XCTAssertNil(harness.coordinator.statusMessage)
     }
 
     @MainActor

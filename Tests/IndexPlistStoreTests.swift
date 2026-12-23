@@ -270,6 +270,89 @@ final class IndexPlistStoreTests: XCTestCase {
         XCTAssertEqual(try store.apply(assignments: assignments, force: false), .alreadyInSync)
     }
 
+    func testMultiDisplayDemotesLinkedAllSpacesAndDisplaysToIdleOnly() throws {
+        let originalURL = URL(fileURLWithPath: "/Users/test/Pictures/original.jpg")
+        let linkedEntry = try makeLinkedEntry(url: originalURL)
+
+        let rootFixture: [String: Any] = [
+            "AllSpacesAndDisplays": linkedEntry,
+            "SystemDefault": linkedEntry,
+            "Spaces": [String: Any](),
+            "Displays": [String: Any](),
+        ]
+        try writeRawPlist(rootFixture)
+
+        let store = IndexPlistStore(plistURL: plistURL)
+        let assignments: [String: URL] = [
+            "UUID-A": URL(fileURLWithPath: "/tmp/display_a.jpeg"),
+            "UUID-B": URL(fileURLWithPath: "/tmp/display_b.jpeg"),
+        ]
+
+        XCTAssertFalse(try store.isInSync(assignments: assignments))
+        XCTAssertEqual(try store.apply(assignments: assignments, force: false), .updated)
+
+        let root = try readRawPlist()
+        let allSpaces = try XCTUnwrap(root["AllSpacesAndDisplays"] as? NSDictionary)
+        XCTAssertEqual(allSpaces["Type"] as? String, "idle")
+        XCTAssertNil(allSpaces["Linked"])
+        XCTAssertNil(allSpaces["Desktop"])
+        let allSpacesIdle = try XCTUnwrap(allSpaces["Idle"] as? NSDictionary)
+        XCTAssertEqual(extractURL(fromSection: allSpacesIdle), originalURL.absoluteString)
+
+        let displays = try XCTUnwrap(root["Displays"] as? NSDictionary)
+        for (uuid, expectedURL) in assignments {
+            let entry = try XCTUnwrap(displays[uuid] as? NSDictionary)
+            XCTAssertEqual(entry["Type"] as? String, "individual")
+            XCTAssertEqual(
+                IndexPlistStore.extractImageURLString(from: entry),
+                expectedURL.absoluteString
+            )
+        }
+
+        XCTAssertTrue(try store.isInSync(assignments: assignments))
+        XCTAssertEqual(try store.apply(assignments: assignments, force: false), .alreadyInSync)
+    }
+
+    func testTransitionFromSingleToMultiDisplayDemotesIndividualAllSpacesAndDisplays() throws {
+        let lockScreenURL = URL(fileURLWithPath: "/Users/test/Pictures/lock.jpg")
+        let firstDisplayURL = URL(fileURLWithPath: "/tmp/display_a.jpeg")
+        let secondDisplayURL = URL(fileURLWithPath: "/tmp/display_b.jpeg")
+        let linkedEntry = try makeLinkedEntry(url: lockScreenURL)
+
+        let rootFixture: [String: Any] = [
+            "AllSpacesAndDisplays": linkedEntry,
+            "SystemDefault": linkedEntry,
+            "Spaces": [String: Any](),
+            "Displays": [String: Any](),
+        ]
+        try writeRawPlist(rootFixture)
+
+        let store = IndexPlistStore(plistURL: plistURL)
+        XCTAssertEqual(try store.apply(assignments: ["UUID-A": firstDisplayURL], force: false), .updated)
+
+        let singleRoot = try readRawPlist()
+        let singleAllSpaces = try XCTUnwrap(singleRoot["AllSpacesAndDisplays"] as? NSDictionary)
+        XCTAssertEqual(singleAllSpaces["Type"] as? String, "individual")
+
+        let multiAssignments: [String: URL] = [
+            "UUID-A": firstDisplayURL,
+            "UUID-B": secondDisplayURL,
+        ]
+        XCTAssertFalse(try store.isInSync(assignments: multiAssignments))
+        XCTAssertEqual(try store.apply(assignments: multiAssignments, force: false), .updated)
+
+        let multiRoot = try readRawPlist()
+        let multiAllSpaces = try XCTUnwrap(multiRoot["AllSpacesAndDisplays"] as? NSDictionary)
+        XCTAssertEqual(multiAllSpaces["Type"] as? String, "idle")
+        XCTAssertNil(multiAllSpaces["Desktop"])
+        XCTAssertNil(multiAllSpaces["Linked"])
+        let preservedIdle = try XCTUnwrap(multiAllSpaces["Idle"] as? NSDictionary)
+        XCTAssertEqual(extractURL(fromSection: preservedIdle), lockScreenURL.absoluteString)
+
+        XCTAssertTrue(try store.isInSync(assignments: multiAssignments))
+        XCTAssertEqual(try store.apply(assignments: multiAssignments, force: false), .alreadyInSync)
+    }
+
     func testLinkedConversionOverwritesStaleIdleWithActiveLinkedPayload() throws {
         let staleIdleURL = URL(fileURLWithPath: "/Users/test/Pictures/stale_idle.jpg")
         let activeLinkedURL = URL(fileURLWithPath: "/Users/test/Pictures/active_linked.jpg")
@@ -374,12 +457,33 @@ final class IndexPlistStoreTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: store.backupURL), backupSnapshot)
 
         try store.restoreBackup()
+        XCTAssertFalse(store.hasBackup)
         let restoredRoot = try readRawPlist()
         let displays = try XCTUnwrap(restoredRoot["Displays"] as? NSDictionary)
         let restoredEntry = try XCTUnwrap(displays["UUID-A"] as? NSDictionary)
         XCTAssertEqual(
             IndexPlistStore.extractImageURLString(from: restoredEntry),
             originalURL.absoluteString
+        )
+
+        // After restoring, a subsequent apply captures a fresh backup of the updated store.
+        let userUpdatedURL = URL(fileURLWithPath: "/System/Library/UserUpdated.heic")
+        try writeFixturePlist(
+            systemDefaultURL: userUpdatedURL,
+            displayUUIDs: ["UUID-A"],
+            spaces: ["SPACE-1": ["UUID-A"]]
+        )
+        XCTAssertEqual(try store.apply(assignments: ["UUID-A": targetURL], force: false), .updated)
+        XCTAssertTrue(store.hasBackup)
+
+        try store.restoreBackup()
+        XCTAssertFalse(store.hasBackup)
+        let reRestoredRoot = try readRawPlist()
+        let reRestoredDisplays = try XCTUnwrap(reRestoredRoot["Displays"] as? NSDictionary)
+        let reRestoredEntry = try XCTUnwrap(reRestoredDisplays["UUID-A"] as? NSDictionary)
+        XCTAssertEqual(
+            IndexPlistStore.extractImageURLString(from: reRestoredEntry),
+            userUpdatedURL.absoluteString
         )
     }
 
