@@ -577,7 +577,8 @@ test("site static integrity checks", (t) => {
   assert.match(html, /apple-touch-icon\.png/, "Missing apple-touch-icon.png reference");
   assert.doesNotMatch(html, /\bdata-download-label\b/, "Dead data-download-label attribute found");
   assert.match(html, /\brole\s*=\s*["']slider["']/i, 'Missing role="slider"');
-  assert.match(html, /\brole\s*=\s*["']tablist["']/i, 'Missing role="tablist"');
+  assert.doesNotMatch(html, /id="preview"/, "Interactive preview section should be removed");
+  assert.doesNotMatch(html, /href="#preview"/, "Nav should not link to removed #preview section");
 
   assert.doesNotMatch(html, /<p\b[^>]*\bstyle\s*=/i, "Inline style attribute found on <p> element");
   assert.match(
@@ -615,8 +616,6 @@ test("site static integrity checks", (t) => {
     `Feature 2 outer SVG path must be closed (ending with Z): ${feature2Paths[0]}`,
   );
 
-  assert.match(html, /id="popover-source-pill">Built-in preset</, "Preset pill should default to Built-in preset");
-  assert.match(html, /id="studio-mask-toggle"[^>]*role="switch"/, "Studio mask toggle should use role=switch");
   assert.match(html, /data-hero-backdrop="daylight"/, "Hero backdrop switcher should include daylight preset");
   assert.doesNotMatch(html, /—/, "Em dash found in site/index.html");
 });
@@ -638,8 +637,8 @@ test("site stylesheet and app hygiene checks", () => {
     /\.compare-slider\s*\{[^}]*cursor:\s*ew-resize;/s,
     ".compare-slider should set cursor: ew-resize",
   );
-  assert.match(css, /\.studio-body\s*\{[^}]*align-items:\s*start;/s, ".studio-body should use align-items: start");
-  assert.match(css, /\.preview-screen\s*\{[^}]*border-radius:\s*3px;/s, ".preview-screen should use 3px border-radius");
+  assert.doesNotMatch(css, /\.studio-card\b/, "Removed studio CSS should not remain");
+  assert.doesNotMatch(css, /\.preview-stage\b/, "Removed preview stage CSS should not remain");
   assert.match(
     css,
     /\.source-details-body\s+p\s*\{[^}]*overflow-wrap:\s*anywhere;/s,
