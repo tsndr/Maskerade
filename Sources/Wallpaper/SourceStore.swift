@@ -251,27 +251,6 @@ struct SourceStore: Sendable {
         }
     }
 
-    func pruneRenderedCache(keepingURLs activeURLs: Set<URL>) {
-        let fm = FileManager.default
-        guard let items = try? fm.contentsOfDirectory(
-            at: renderedDirectory,
-            includingPropertiesForKeys: nil
-        ) else {
-            return
-        }
-
-        let keepNames = Set(activeURLs.map { $0.standardizedFileURL.lastPathComponent })
-        for item in items {
-            let name = item.standardizedFileURL.lastPathComponent
-            if name.hasPrefix(".") || name.hasSuffix(".tmp") {
-                continue
-            }
-            if !keepNames.contains(name) {
-                try? fm.removeItem(at: item)
-            }
-        }
-    }
-
     private static func streamAndHash(
         from sourceURL: URL,
         to destinationURL: URL,

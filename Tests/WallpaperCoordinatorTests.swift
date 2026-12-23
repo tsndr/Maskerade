@@ -528,10 +528,10 @@ final class WallpaperCoordinatorTests: XCTestCase {
 
         let staleOldHashURL = harness.store.renderedDirectory
             .appendingPathComponent("deadbeef_3456x2234_s2_b74_r16.3.png")
-        let staleActiveGeometryURL = harness.store.renderedDirectory
+        let disconnectedDisplayURL = harness.store.renderedDirectory
             .appendingPathComponent("\(source.sha256Prefix)_1920x1080_s1_b30_r16.3.png")
         try Data("old-hash".utf8).write(to: staleOldHashURL)
-        try Data("old-geometry".utf8).write(to: staleActiveGeometryURL)
+        try Data("disconnected-display".utf8).write(to: disconnectedDisplayURL)
 
         await harness.coordinator.reconcile(force: false)
 
@@ -565,11 +565,75 @@ final class WallpaperCoordinatorTests: XCTestCase {
 
         let didPrune = await waitUntil {
             !FileManager.default.fileExists(atPath: staleOldHashURL.path)
-                && !FileManager.default.fileExists(atPath: staleActiveGeometryURL.path)
         }
         XCTAssertTrue(didPrune)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: disconnectedDisplayURL.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: expectedBuiltInURL.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: expectedExternalURL.path))
+    }
+
+    @MainActor
+    func testClamshellDisconnectAndReconnectPreservesCachedRenderAndUpscaledFlag() async throws {
+        let builtIn = makeDisplay(
+            id: 1,
+            uuid: "DISP-BUILTIN",
+            name: "Built-in Retina",
+            width: 3456,
+            height: 2234,
+            scale: 2.0,
+            menuBarHeightPx: 74,
+            isBuiltIn: true
+        )
+        let external = makeDisplay(
+            id: 2,
+            uuid: "DISP-EXTERNAL",
+            name: "Studio Display",
+            width: 5120,
+            height: 2880,
+            scale: 2.0,
+            menuBarHeightPx: 50,
+            isBuiltIn: false
+        )
+
+        let harness = try makeHarness(displays: [builtIn, external])
+        defer { harness.cleanup() }
+
+        harness.renderer.configure(upscaledByUUID: [
+            builtIn.uuid: true,
+            external.uuid: false,
+        ])
+        let source = try await seedStoredSource(in: harness)
+
+        await harness.coordinator.reconcile(force: false)
+        XCTAssertEqual(harness.renderer.renderCalls.count, 2)
+
+        let builtInURL = harness.store.renderedURL(
+            for: source,
+            display: builtIn,
+            cornerRadiusPoints: harness.renderer.cornerRadiusPoints
+        )
+        let externalURL = harness.store.renderedURL(
+            for: source,
+            display: external,
+            cornerRadiusPoints: harness.renderer.cornerRadiusPoints
+        )
+
+        // Enter clamshell mode (built-in display disappears) and trigger a reconcile that prunes.
+        harness.inspector.displays = [external]
+        await harness.coordinator.reconcile(force: true)
+        XCTAssertEqual(harness.renderer.renderCalls.count, 3)
+
+        // Yield briefly to allow background pruning task to complete.
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: builtInURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: externalURL.path))
+
+        // Re-open lid: built-in display reconnects with a cache hit and keeps its upscaled flag.
+        harness.inspector.displays = [builtIn, external]
+        await harness.coordinator.reconcile(force: false)
+        XCTAssertEqual(harness.renderer.renderCalls.count, 3)
+        XCTAssertEqual(harness.coordinator.displayStates[builtIn.uuid], .applied(wasUpscaled: true))
+        XCTAssertEqual(harness.coordinator.displayStates[external.uuid], .applied(wasUpscaled: false))
     }
 
     @MainActor

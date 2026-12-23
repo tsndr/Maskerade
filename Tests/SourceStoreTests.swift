@@ -185,7 +185,7 @@ final class SourceStoreTests: XCTestCase {
         XCTAssertNil(store.loadCurrentSource())
     }
 
-    func testPruneRenderedCacheKeepingURLsRemovesStaleGeometriesAndKeepsActiveAndTempFiles() throws {
+    func testPruneRenderedCacheKeepingHashPrefixRemovesOldHashesAndPreservesGeometriesAndTempFiles() throws {
         let store = SourceStore(baseDirectory: tempDir.appendingPathComponent("Store", isDirectory: true))
         let externalURL = tempDir.appendingPathComponent("photo.png")
         try writeTinyPNG(to: externalURL)
@@ -200,10 +200,10 @@ final class SourceStoreTests: XCTestCase {
             backingScaleFactor: 2.0,
             menuBarHeightPx: 48
         )
-        let staleGeometryDisplay = DisplayProfile(
-            displayID: 1,
-            uuid: "U1",
-            localizedName: "Main",
+        let disconnectedDisplay = DisplayProfile(
+            displayID: 2,
+            uuid: "U2",
+            localizedName: "External",
             pixelWidth: 2560,
             pixelHeight: 1440,
             backingScaleFactor: 2.0,
@@ -211,21 +211,21 @@ final class SourceStoreTests: XCTestCase {
         )
 
         let activeURL = store.renderedURL(for: saved, display: activeDisplay)
-        let staleGeometryURL = store.renderedURL(for: saved, display: staleGeometryDisplay)
+        let disconnectedURL = store.renderedURL(for: saved, display: disconnectedDisplay)
         let staleHashURL = store.renderedDirectory.appendingPathComponent("deadbeef_1920x1080_s2_b48_r16.3.png")
         let dotFileURL = store.renderedDirectory.appendingPathComponent(".keep")
-        let tempFileURL = store.renderedDirectory.appendingPathComponent("\(saved.sha256Prefix)_pending.png.tmp")
+        let tempFileURL = store.renderedDirectory.appendingPathComponent("deadbeef_pending.png.tmp")
 
-        for url in [activeURL, staleGeometryURL, staleHashURL, dotFileURL, tempFileURL] {
+        for url in [activeURL, disconnectedURL, staleHashURL, dotFileURL, tempFileURL] {
             try Data("x".utf8).write(to: url)
         }
 
-        store.pruneRenderedCache(keepingURLs: [activeURL])
+        store.pruneRenderedCache(keepingHashPrefix: saved.sha256Prefix)
 
         XCTAssertTrue(FileManager.default.fileExists(atPath: activeURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: disconnectedURL.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: dotFileURL.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: tempFileURL.path))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: staleGeometryURL.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: staleHashURL.path))
     }
 

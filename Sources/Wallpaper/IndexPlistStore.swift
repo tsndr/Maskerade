@@ -115,18 +115,9 @@ struct IndexPlistStore: Sendable {
         }
 
         if root["AllSpacesAndDisplays"] is NSMutableDictionary {
-            if assignments.count == 1, let targetURL = assignments.values.first {
-                let allSpacesDesktop = try Self.makeDesktopDictionary(for: targetURL, timestamp: now)
-                try Self.setDesktop(
-                    allSpacesDesktop,
-                    forKey: "AllSpacesAndDisplays",
-                    in: root,
-                    template: systemDefault
-                )
-            } else if assignments.count > 1 {
-                // Demote global desktop override so per-display entries take effect immediately.
-                try Self.demoteAllSpacesToIdleOnly(in: root, template: systemDefault)
-            }
+            // Always demote global desktop override so per-display entries apply independently
+            // and clamshell or disconnect transitions cannot leak one display's mask onto another.
+            try Self.demoteAllSpacesToIdleOnly(in: root, template: systemDefault)
         }
 
         let outputData: Data
@@ -219,17 +210,11 @@ struct IndexPlistStore: Sendable {
         }
 
         if let allSpacesEntry = root["AllSpacesAndDisplays"] as? NSDictionary {
-            if assignments.count == 1, let targetURL = assignments.values.first {
-                if !Self.urlsMatch(Self.extractImageURLString(from: allSpacesEntry), targetURL: targetURL) {
-                    return false
-                }
-            } else if assignments.count > 1 {
-                if (allSpacesEntry["Type"] as? String) != "idle"
-                    || allSpacesEntry["Desktop"] != nil
-                    || allSpacesEntry["Linked"] != nil
-                {
-                    return false
-                }
+            if (allSpacesEntry["Type"] as? String) != "idle"
+                || allSpacesEntry["Desktop"] != nil
+                || allSpacesEntry["Linked"] != nil
+            {
+                return false
             }
         }
 

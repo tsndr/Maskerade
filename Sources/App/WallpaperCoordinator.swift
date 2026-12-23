@@ -676,17 +676,17 @@ final class WallpaperCoordinator {
             didCommitFinalStates = true
 
             if (didRenderAny || applyMode != .alreadyInSync), normalized.skippedCount == 0 {
-                let keptURLs = Set(assignments.values)
-                let keptFileNames = Set(keptURLs.map(\.lastPathComponent))
-                let prunedFlags = upscaledFlags.filter { keptFileNames.contains($0.key) }
+                let activePrefix = "\(source.sha256Prefix)_"
+                let prunedFlags = upscaledFlags.filter { $0.key.hasPrefix(activePrefix) }
                 if prunedFlags.count != upscaledFlags.count {
                     saveUpscaledFlags(prunedFlags)
                 }
 
+                let hashPrefix = source.sha256Prefix
                 pruneTask?.cancel()
                 pruneTask = Task.detached(priority: .utility) {
                     guard !Task.isCancelled else { return }
-                    store.pruneRenderedCache(keepingURLs: keptURLs)
+                    store.pruneRenderedCache(keepingHashPrefix: hashPrefix)
                 }
             }
         } else {
