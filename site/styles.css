@@ -434,7 +434,6 @@ button {
   background: #000000;
   user-select: none;
   touch-action: pan-y;
-  cursor: ew-resize;
 }
 
 .compare-layer {

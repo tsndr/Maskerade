@@ -626,6 +626,16 @@ test("site stylesheet and app hygiene checks", () => {
   assert.doesNotMatch(css, /--accent-coral\b/, "Unused --accent-coral custom property found");
   assert.doesNotMatch(css, /--bg-elevated\b/, "Unused --bg-elevated custom property found");
   assert.match(css, /--compare-border\s*:/, "Missing --compare-border custom property");
+  assert.doesNotMatch(
+    css,
+    /\.compare-frame\s*\{[^}]*cursor\s*:/s,
+    ".compare-frame should not set a drag cursor",
+  );
+  assert.match(
+    css,
+    /\.compare-slider\s*\{[^}]*cursor:\s*ew-resize;/s,
+    ".compare-slider should set cursor: ew-resize",
+  );
   assert.match(css, /\.studio-body\s*\{[^}]*align-items:\s*start;/s, ".studio-body should use align-items: start");
   assert.match(css, /\.preview-screen\s*\{[^}]*border-radius:\s*3px;/s, ".preview-screen should use 3px border-radius");
   assert.match(
