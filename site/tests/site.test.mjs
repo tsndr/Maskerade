@@ -33,6 +33,18 @@ import {
   formatReleasePresentation,
 } from "../lib/release-resolver.js";
 
+import {
+  REPO_API_URL,
+  REPO_STATS_CACHE_KEY,
+  REPO_STATS_CACHE_TTL_MS,
+  HOMEBREW_COMMUNITY_STARS,
+  HOMEBREW_SELF_SUBMIT_STARS,
+  resolveRepoStats,
+  readCachedRepoStats,
+  writeCachedRepoStats,
+  formatHomebrewStarProgress,
+} from "../lib/repo-stats.js";
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SITE_DIR = path.resolve(__dirname, "..");
 
@@ -617,12 +629,108 @@ test("site static integrity checks", (t) => {
   );
 
   assert.match(html, /data-hero-backdrop="daylight"/, "Hero backdrop switcher should include daylight preset");
+  assert.match(html, /id="homebrew-cask"/, "Missing Homebrew Cask goal section");
+  assert.match(html, /\bdata-star-count\b/, "Missing data-star-count hook");
+  assert.match(html, /\bdata-homebrew-badge\b/, "Missing data-homebrew-badge hook");
+  assert.match(html, /\bdata-homebrew-progressbar\b/, "Missing data-homebrew-progressbar hook");
+  assert.match(html, /brew install --cask maskerade/, "Missing planned Homebrew cask command");
+  assert.match(html, /maximized windows/i, "Landing copy should highlight maximized windows pain point");
+  assert.match(html, /Star on GitHub/, "Landing copy should include Star on GitHub CTA");
   assert.doesNotMatch(html, /—/, "Em dash found in site/index.html");
+});
+
+test("repo-stats validates GitHub payloads, caches with TTL, and formats Homebrew star milestones", () => {
+  assert.equal(REPO_API_URL, "https://api.github.com/repos/tsndr/Maskerade");
+  assert.equal(HOMEBREW_COMMUNITY_STARS, 75);
+  assert.equal(HOMEBREW_SELF_SUBMIT_STARS, 225);
+  assert.equal(REPO_STATS_CACHE_TTL_MS, 10 * 60 * 1000);
+
+  assert.deepEqual(resolveRepoStats({ stargazers_count: 0 }), { stars: 0 });
+  assert.deepEqual(resolveRepoStats({ stargazers_count: 42 }), { stars: 42 });
+  for (const invalid of [
+    null,
+    undefined,
+    [],
+    {},
+    { stargazers_count: -1 },
+    { stargazers_count: 12.5 },
+    { stargazers_count: "42" },
+    { stargazers_count: NaN },
+  ]) {
+    assert.equal(resolveRepoStats(invalid), null);
+  }
+
+  assert.deepEqual(formatHomebrewStarProgress(15), {
+    stars: 15,
+    target: 75,
+    percent: 20,
+    badgeText: "15 / 75 stars",
+    progressText: "60 more stars to reach Homebrew's 75-star threshold",
+    reachedCommunityGoal: false,
+  });
+
+  assert.deepEqual(formatHomebrewStarProgress(74), {
+    stars: 74,
+    target: 75,
+    percent: 98.7,
+    badgeText: "74 / 75 stars",
+    progressText: "1 more star to reach Homebrew's 75-star threshold",
+    reachedCommunityGoal: false,
+  });
+
+  assert.deepEqual(formatHomebrewStarProgress(90), {
+    stars: 90,
+    target: 225,
+    percent: 40,
+    badgeText: "90 / 225 stars",
+    progressText: "75-star community threshold reached (135 to 225 for self-submission)",
+    reachedCommunityGoal: true,
+  });
+
+  assert.deepEqual(formatHomebrewStarProgress(1200), {
+    stars: 1200,
+    target: 225,
+    percent: 100,
+    badgeText: "1,200 stars",
+    progressText: "Homebrew star threshold reached. Thanks for the support!",
+    reachedCommunityGoal: true,
+  });
+
+  assert.equal(formatHomebrewStarProgress(-1), null);
+  assert.equal(formatHomebrewStarProgress(null), null);
+
+  const backing = new Map();
+  const storage = {
+    getItem: (key) => (backing.has(key) ? backing.get(key) : null),
+    setItem: (key, value) => backing.set(key, value),
+  };
+
+  const t0 = 1_700_000_000_000;
+  assert.equal(writeCachedRepoStats(storage, { stargazers_count: 33 }, t0), true);
+  assert.ok(backing.has(REPO_STATS_CACHE_KEY));
+  assert.deepEqual(readCachedRepoStats(storage, t0 + 60_000), { stars: 33 });
+  assert.equal(readCachedRepoStats(storage, t0 + REPO_STATS_CACHE_TTL_MS), null);
+  assert.equal(readCachedRepoStats(storage, t0 - 1), null);
+
+  backing.set(REPO_STATS_CACHE_KEY, "{broken");
+  assert.equal(readCachedRepoStats(storage, t0 + 1000), null);
+
+  const throwingStorage = {
+    getItem() {
+      throw new Error("denied");
+    },
+    setItem() {
+      throw new Error("denied");
+    },
+  };
+  assert.equal(writeCachedRepoStats(throwingStorage, { stargazers_count: 10 }, t0), false);
+  assert.equal(readCachedRepoStats(throwingStorage, t0), null);
 });
 
 test("site stylesheet and app hygiene checks", () => {
   const css = fs.readFileSync(path.join(SITE_DIR, "styles.css"), "utf8");
   const appJs = fs.readFileSync(path.join(SITE_DIR, "app.js"), "utf8");
+  const repoStatsJs = fs.readFileSync(path.join(SITE_DIR, "lib", "repo-stats.js"), "utf8");
 
   assert.doesNotMatch(css, /--accent-coral\b/, "Unused --accent-coral custom property found");
   assert.doesNotMatch(css, /--bg-elevated\b/, "Unused --bg-elevated custom property found");
@@ -671,6 +779,9 @@ test("site stylesheet and app hygiene checks", () => {
   );
   assert.match(appJs, /data-checksum-code/, "app.js should sync data-checksum-code");
   assert.match(appJs, /data-checksum-copy/, "app.js should sync data-checksum-copy");
+  assert.match(appJs, /data-star-count/, "app.js should sync data-star-count");
+  assert.match(appJs, /data-homebrew-badge/, "app.js should sync data-homebrew-badge");
   assert.doesNotMatch(css, /—/, "Em dash found in site/styles.css");
   assert.doesNotMatch(appJs, /—/, "Em dash found in site/app.js");
+  assert.doesNotMatch(repoStatsJs, /—/, "Em dash found in site/lib/repo-stats.js");
 });

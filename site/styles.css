@@ -36,8 +36,12 @@
   --text-muted: #8b8f9e;
   --hero-title-gradient: linear-gradient(180deg, #ffffff 32%, #c5c9d8 100%);
   --accent-indigo: #818cf8;
+  --accent-amber: #fbbf24;
+  --btn-primary-star: #b45309;
   --badge-green-fg: #4ade80;
   --badge-green-bg: rgba(74, 222, 128, 0.14);
+  --badge-amber-fg: #fbbf24;
+  --badge-amber-bg: rgba(251, 191, 36, 0.15);
   --btn-primary-bg: #f5f5f7;
   --btn-primary-fg: #0a0b0f;
   --btn-primary-hover: #ffffff;
@@ -67,8 +71,12 @@
   --text-muted: #5c6272;
   --hero-title-gradient: linear-gradient(180deg, #0d0f14 25%, #2f3545 100%);
   --accent-indigo: #4338ca;
+  --accent-amber: #b45309;
+  --btn-primary-star: #fbbf24;
   --badge-green-fg: #156d2c;
   --badge-green-bg: rgba(21, 109, 44, 0.12);
+  --badge-amber-fg: #9a5b04;
+  --badge-amber-bg: rgba(217, 119, 6, 0.13);
   --btn-primary-bg: #101218;
   --btn-primary-fg: #ffffff;
   --btn-primary-hover: #252936;
@@ -260,24 +268,6 @@ button {
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.18);
 }
 
-.icon-link {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 34px;
-  height: 34px;
-  border-radius: 999px;
-  color: var(--text-secondary);
-  background: var(--bg-subtle);
-  border: 1px solid var(--border);
-  transition: color var(--transition), background var(--transition);
-}
-
-.icon-link:hover {
-  color: var(--text);
-  background: var(--bg-subtle-hover);
-}
-
 /* Buttons */
 .btn {
   display: inline-flex;
@@ -331,13 +321,27 @@ button {
   font-size: 13px;
 }
 
-.version-pill {
+.version-pill,
+.star-count-pill {
   padding: 2px 7px;
   border-radius: 999px;
   font-size: 11.5px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   background: rgba(128, 128, 128, 0.24);
+}
+
+.star-icon {
+  color: var(--accent-amber);
+  flex-shrink: 0;
+}
+
+.btn-primary .star-icon {
+  color: var(--btn-primary-star);
+}
+
+.header-star-btn {
+  gap: 6px;
 }
 
 /* Hero */
@@ -401,6 +405,25 @@ button {
   justify-content: center;
   gap: 12px;
   margin-top: 22px;
+}
+
+.hero-homebrew-note {
+  margin: 14px 0 0;
+  font-size: 13.5px;
+  color: var(--text-secondary);
+}
+
+.hero-homebrew-note a {
+  color: var(--text);
+  font-weight: 550;
+  text-decoration: underline;
+  text-decoration-color: var(--border-strong);
+  text-underline-offset: 3px;
+  transition: text-decoration-color var(--transition);
+}
+
+.hero-homebrew-note a:hover {
+  text-decoration-color: var(--text);
 }
 
 .hero-meta {
@@ -1169,8 +1192,9 @@ button {
 
 .install-card-top {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 12px;
+  gap: 8px 12px;
   margin-bottom: 10px;
 }
 
@@ -1197,6 +1221,73 @@ button {
 .badge-green {
   background: var(--badge-green-bg);
   color: var(--badge-green-fg);
+}
+
+.badge-amber {
+  background: var(--badge-amber-bg);
+  color: var(--badge-amber-fg);
+}
+
+.homebrew-card {
+  margin-top: 16px;
+  box-shadow: var(--card-highlight);
+}
+
+.homebrew-progress {
+  margin: 0 0 20px;
+  max-width: 46ch;
+}
+
+.homebrew-progress-track {
+  position: relative;
+  height: 8px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+}
+
+.homebrew-progress-fill {
+  display: block;
+  height: 100%;
+  width: var(--progress, 0%);
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--accent-amber), var(--accent-green));
+  transition: width 320ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.homebrew-progress-label {
+  margin: 8px 0 0;
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}
+
+.homebrew-preview {
+  padding: 18px;
+  border-radius: var(--radius-lg);
+  background: var(--bg-inset);
+  border: 1px solid var(--border);
+}
+
+.homebrew-preview-eyebrow {
+  margin: 0 0 10px;
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.homebrew-code-box {
+  padding: 10px 12px;
+}
+
+.homebrew-preview-note {
+  margin: 12px 0 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--text-muted);
 }
 
 .install-actions {
@@ -1421,7 +1512,18 @@ button {
     display: none;
   }
 
-  .header-actions .btn-sm {
+  .header-actions .btn-primary.btn-sm {
+    display: none;
+  }
+
+  .header-star-btn {
+    width: 34px;
+    height: 34px;
+    padding: 0;
+  }
+
+  .header-star-label,
+  .header-star-btn .star-count-pill {
     display: none;
   }
 
@@ -1532,7 +1634,7 @@ button {
     font-size: 11px;
   }
 
-  .icon-link {
+  .header-star-btn {
     width: 30px;
     height: 30px;
   }

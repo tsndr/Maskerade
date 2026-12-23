@@ -3,10 +3,10 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Maskerade: Blacked-out menu bars and rounded corners for macOS</title>
+    <title>Maskerade: Hide the MacBook notch and stop wallpaper peeking behind maximized windows</title>
     <meta
       name="description"
-      content="A lightweight native macOS menu bar app that fits pure-black menu bars and Apple 16.3 pt continuous rounded wallpaper corners to every connected display and Space."
+      content="Hate the MacBook notch and bright wallpaper peeking behind maximized windows? Maskerade blacks out your menu bar and rounds all four wallpaper corners across every display and Space."
     />
     <meta name="theme-color" content="#0a0b0f" media="(prefers-color-scheme: dark)" />
     <meta name="theme-color" content="#f2f3f7" media="(prefers-color-scheme: light)" />
@@ -15,10 +15,10 @@
     <link rel="apple-touch-icon" href="assets/apple-touch-icon.png" />
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="Maskerade" />
-    <meta property="og:title" content="Maskerade for macOS" />
+    <meta property="og:title" content="Maskerade: Hide the MacBook notch and wallpaper bleed on macOS" />
     <meta
       property="og:description"
-      content="Blacked-out menu bars and continuous 16.3 pt rounded wallpaper corners, automatically fitted to every connected display and virtual desktop on macOS."
+      content="Hide the MacBook notch and stop bright wallpaper from peeking behind maximized windows, automatically fitted to every connected display and Space."
     />
     <meta property="og:url" content="https://tsndr.github.io/Maskerade/" />
     <meta property="og:image" content="https://tsndr.github.io/Maskerade/assets/og-image.png" />
@@ -26,18 +26,18 @@
     <meta property="og:image:height" content="630" />
     <meta
       property="og:image:alt"
-      content="Maskerade for macOS displaying a pure-black menu bar and continuous rounded wallpaper corners"
+      content="Maskerade for macOS hiding the MacBook notch with a pure-black menu bar and continuous rounded wallpaper corners"
     />
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:title" content="Maskerade for macOS" />
+    <meta name="twitter:title" content="Maskerade: Hide the MacBook notch and wallpaper bleed on macOS" />
     <meta
       name="twitter:description"
-      content="Blacked-out menu bars and continuous 16.3 pt rounded wallpaper corners, automatically fitted to every connected display and Space."
+      content="Hide the MacBook notch and stop bright wallpaper from peeking behind maximized windows across every display and Space."
     />
     <meta name="twitter:image" content="https://tsndr.github.io/Maskerade/assets/og-image.png" />
     <meta
       name="twitter:image:alt"
-      content="Maskerade for macOS displaying a pure-black menu bar and continuous rounded wallpaper corners"
+      content="Maskerade for macOS hiding the MacBook notch with a pure-black menu bar and continuous rounded wallpaper corners"
     />
     <script>
       (function () {
@@ -85,7 +85,7 @@
         </a>
 
         <nav class="site-nav" aria-label="Primary">
-          <a href="#features">Features</a>
+          <a href="#features">Why Maskerade</a>
           <a href="#how-it-works">How It Works</a>
           <a href="#install">Install</a>
         </nav>
@@ -103,15 +103,17 @@
             </button>
           </div>
           <a
-            class="icon-link"
+            class="btn btn-secondary btn-sm header-star-btn"
             href="https://github.com/tsndr/Maskerade"
-            aria-label="Maskerade on GitHub"
+            aria-label="Star Maskerade on GitHub"
           >
-            <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true">
+            <svg class="star-icon" viewBox="0 0 20 20" width="15" height="15" fill="currentColor" aria-hidden="true">
               <path
-                d="M12 1.5a10.5 10.5 0 0 0-3.32 20.46c.53.1.72-.23.72-.5v-1.92c-2.92.64-3.54-1.24-3.54-1.24-.48-1.22-1.17-1.54-1.17-1.54-.95-.65.07-.64.07-.64 1.06.08 1.61 1.09 1.61 1.09.94 1.61 2.46 1.14 3.06.87.1-.68.37-1.14.67-1.4-2.33-.26-4.78-1.17-4.78-5.19 0-1.15.41-2.09 1.08-2.82-.11-.27-.47-1.33.1-2.78 0 0 .88-.28 2.89 1.08a10.05 10.05 0 0 1 5.26 0c2-1.36 2.88-1.08 2.88-1.08.58 1.45.22 2.51.11 2.78.67.73 1.08 1.67 1.08 2.82 0 4.03-2.46 4.92-4.8 5.18.38.33.71.97.71 1.96v2.9c0 .28.19.61.73.5A10.5 10.5 0 0 0 12 1.5Z"
+                d="M10 1.8l2.47 5.01 5.53.8-4 3.9.94 5.51L10 14.42l-4.94 2.6.94-5.51-4-3.9 5.53-.8L10 1.8Z"
               />
             </svg>
+            <span class="header-star-label">Star</span>
+            <span class="star-count-pill" data-star-count hidden></span>
           </a>
           <a
             class="btn btn-primary btn-sm"
@@ -146,12 +148,12 @@
           </div>
 
           <h1 class="hero-title">
-            Blacked-out menu bars and rounded corners, fitted to every Mac display.
+            Hide the notch. Stop wallpaper peeking behind maximized windows.
           </h1>
           <p class="hero-subtitle">
-            Pick one wallpaper. Maskerade measures each screen's exact resolution, notch, and menu
-            bar height, renders continuous 16.3 pt corners, and keeps every display and Space in
-            sync.
+            If the MacBook notch sticking into your menu bar and bright slivers of wallpaper
+            peeking around maximized windows drive you crazy too, Maskerade fixes both: a pure-black
+            menu bar strip and continuous 16.3 pt corners across every display and Space.
           </p>
 
           <div class="hero-cta">
@@ -166,15 +168,26 @@
               <span>Download for macOS</span>
               <span class="version-pill" data-release-version hidden></span>
             </a>
-            <a class="btn btn-secondary btn-lg" href="https://github.com/tsndr/Maskerade">
-              View on GitHub
+            <a class="btn btn-secondary btn-lg btn-star" href="https://github.com/tsndr/Maskerade">
+              <svg class="star-icon" viewBox="0 0 20 20" width="16" height="16" fill="currentColor" aria-hidden="true">
+                <path
+                  d="M10 1.8l2.47 5.01 5.53.8-4 3.9.94 5.51L10 14.42l-4.94 2.6.94-5.51-4-3.9 5.53-.8L10 1.8Z"
+                />
+              </svg>
+              <span>Star on GitHub</span>
+              <span class="star-count-pill" data-star-count hidden></span>
             </a>
           </div>
+
+          <p class="hero-homebrew-note">
+            Want <code>brew install --cask maskerade</code>?
+            <a href="#homebrew-cask">Star it on GitHub to help unlock Homebrew Cask</a>.
+          </p>
 
           <ul class="hero-meta" aria-label="Compatibility and build details">
             <li>macOS 26.0+</li>
             <li>Apple Silicon &amp; Intel</li>
-            <li>Swift 6</li>
+            <li>Free &amp; Open Source</li>
             <li>Zero Dependencies</li>
           </ul>
 
@@ -253,7 +266,7 @@
                       <span class="sim-dock-app sim-dock-settings"></span>
                     </div>
                     <span class="compare-badge compare-badge-left" id="compare-badge-left">
-                      Before · Raw desktop
+                      Before · Exposed notch
                     </span>
                   </div>
 
@@ -363,8 +376,8 @@
 
             <div class="compare-footer">
               <p class="compare-caption">
-                Drag or use arrow keys to compare a raw frosted menu bar against Maskerade's
-                pure-black strip and 16.3 pt corners.
+                Drag or use arrow keys to watch the notch blend into a pure-black menu bar and see
+                16.3 pt corners eliminate stray wallpaper edges.
               </p>
               <div class="hero-backdrop-switch" role="group" aria-label="Hero wallpaper backdrop">
                 <button
@@ -403,22 +416,23 @@
       <section id="features" class="section section-banded">
         <div class="container">
           <div class="section-header">
-            <p class="eyebrow">Features</p>
-            <h2 class="section-title">Native macOS engineering, zero clutter.</h2>
+            <p class="eyebrow">Why Maskerade</p>
+            <h2 class="section-title">Built for everyone tired of the notch and corner bleed.</h2>
             <p class="section-lead">
-              Built in pure Swift 6 and SwiftUI with strict concurrency. Set your wallpaper once and
-              forget it is even running.
+              Maximize a window on macOS and bright wallpaper still peeks through the frosted menu
+              bar and outer corners. Maskerade frames your wallpaper in pure black so the notch
+              disappears and your workspace stays distraction-free.
             </p>
           </div>
 
           <div class="popover-showcase">
             <div class="popover-showcase-copy">
-              <p class="eyebrow">Menu Bar Utility</p>
-              <h3>Lives quietly in your menu bar (or completely out of sight).</h3>
+              <p class="eyebrow">One Wallpaper, Every Screen</p>
+              <h3>Fix it once, even when you dock or add Spaces.</h3>
               <p>
-                Click the preview or drop any image right onto the popover. Maskerade inspects every
-                connected monitor, warns if a wallpaper would upscale, and syncs all Spaces in one
-                clean pass.
+                Manually adding a black bar to a wallpaper breaks the moment you plug in an external
+                monitor with a different height, scale, or no notch at all. Drop any image onto
+                Maskerade and it fits every connected screen and Space automatically.
               </p>
               <ul class="check-list">
                 <li>
@@ -427,7 +441,7 @@
                       <path d="M3.5 8.5 6.5 11.5 12.5 5" />
                     </svg>
                   </span>
-                  <span>Drag-and-drop single source wallpaper selection</span>
+                  <span>Drop one wallpaper to mask your MacBook and external displays together</span>
                 </li>
                 <li>
                   <span class="check-badge" aria-hidden="true">
@@ -435,7 +449,7 @@
                       <path d="M3.5 8.5 6.5 11.5 12.5 5" />
                     </svg>
                   </span>
-                  <span>Native <strong>Launch at Login</strong> via <code>SMAppService</code></span>
+                  <span>Native <strong>Launch at Login</strong> via <code>SMAppService</code> so every boot stays clean</span>
                 </li>
                 <li>
                   <span class="check-badge" aria-hidden="true">
@@ -444,7 +458,7 @@
                     </svg>
                   </span>
                   <span>
-                    <strong>Hide menubar icon</strong> mode (reopen from Spotlight or Finder anytime)
+                    <strong>Hide menubar icon</strong> mode to keep your top bar clutter-free (reopen from Spotlight or Finder anytime)
                   </span>
                 </li>
               </ul>
@@ -484,7 +498,8 @@
               <h3>Per-display geometry</h3>
               <p>
                 Measures each display's Retina scale, notch <code>safeAreaInsets.top</code>, and
-                Quartz menu bar bounds so built-in and external monitors align to the pixel.
+                Quartz menu bar height so the black bar sits flush on notched MacBooks and external
+                monitors alike.
               </p>
             </article>
 
@@ -498,9 +513,9 @@
               </div>
               <h3>Continuous 16.3 pt corners</h3>
               <p>
-                Draws Apple's continuous Bezier corner curve scaled per display via ImageIO,
-                preserving EXIF orientation and mapping wide-gamut or HDR inputs to Display P3 at
-                0.95 quality.
+                Masks all four wallpaper corners with Apple's continuous Bezier curve so bright
+                slivers stop peeking behind maximized windows, while preserving EXIF orientation and
+                Display P3 color.
               </p>
             </article>
 
@@ -513,8 +528,8 @@
               </div>
               <h3>Every Space in sync</h3>
               <p>
-                Updates all connected displays across every virtual desktop in one batched pass,
-                preserving lock screens and catching new Spaces on switch.
+                Masks every connected display across all virtual desktops in one batched pass,
+                keeps lock screens untouched, and catches new Spaces on switch.
               </p>
             </article>
 
@@ -526,8 +541,8 @@
               </div>
               <h3>Hot-plug &amp; wake aware</h3>
               <p>
-                Debounces Thunderbolt docks, display changes, and wake events while respecting
-                full-screen Spaces and desktop auto-hide.
+                Debounces Thunderbolt docks, display switches, and wake events so external monitors
+                never snap back to a translucent menu bar.
               </p>
             </article>
 
@@ -553,10 +568,10 @@
                   <path d="m9 12 2 2 4-4" />
                 </svg>
               </div>
-              <h3>Private &amp; offline</h3>
+              <h3>Free, private &amp; open source</h3>
               <p>
-                Zero third-party packages, zero analytics, and zero background network traffic. All
-                processing happens locally on your Mac.
+                MIT-licensed Swift 6 with zero third-party packages, zero analytics, and zero
+                background network traffic. Everything runs locally on your Mac.
               </p>
             </article>
           </div>
@@ -567,7 +582,12 @@
         <div class="container">
           <div class="section-header">
             <p class="eyebrow">How It Works</p>
-            <h2 class="section-title">Four fast, deterministic steps.</h2>
+            <h2 class="section-title">Real wallpapers, not a floating overlay.</h2>
+            <p class="section-lead">
+              Overlay hacks glitch in Mission Control, screen shares, and full-screen apps.
+              Maskerade bakes the black bar and rounded corners directly into native per-display
+              wallpapers in four deterministic steps.
+            </p>
           </div>
 
           <ol class="pipeline-grid">
@@ -643,9 +663,10 @@
         <div class="container">
           <div class="section-header">
             <p class="eyebrow">Install</p>
-            <h2 class="section-title">Up and running in seconds.</h2>
+            <h2 class="section-title">Clean up your desktop in seconds.</h2>
             <p class="section-lead">
-              Requires macOS 26.0 or newer. Universal binary for Apple Silicon and Intel Macs.
+              Free and open source for macOS 26.0+ (Apple Silicon and Intel). Download directly
+              today, and star the repo on GitHub to help unlock Homebrew Cask.
             </p>
           </div>
 
@@ -702,6 +723,67 @@
                 <dd>MIT · Zero Dependencies</dd>
               </div>
             </dl>
+          </article>
+
+          <article id="homebrew-cask" class="install-card homebrew-card">
+            <div class="install-main">
+              <div class="install-card-top">
+                <h3>Help bring Maskerade to Homebrew</h3>
+                <span class="badge badge-amber" data-homebrew-badge>Goal: 75 GitHub stars</span>
+              </div>
+              <p>
+                Official <code>Homebrew/homebrew-cask</code> requires repositories to reach at least
+                <strong>75 GitHub stars</strong> for a community submission (225 for a
+                self-submission). If you also hate the notch and wallpaper peeking around maximized
+                windows, starring Maskerade on GitHub directly helps unlock
+                <code>brew install --cask maskerade</code>.
+              </p>
+
+              <div class="homebrew-progress" data-homebrew-progress hidden>
+                <div
+                  class="homebrew-progress-track"
+                  role="progressbar"
+                  aria-label="GitHub stars toward Homebrew Cask eligibility"
+                  aria-valuemin="0"
+                  aria-valuemax="75"
+                  aria-valuenow="0"
+                  data-homebrew-progressbar
+                >
+                  <span class="homebrew-progress-fill" data-homebrew-fill></span>
+                </div>
+                <p class="homebrew-progress-label" data-homebrew-progress-text></p>
+              </div>
+
+              <div class="install-actions">
+                <a class="btn btn-primary btn-lg btn-star" href="https://github.com/tsndr/Maskerade">
+                  <svg class="star-icon" viewBox="0 0 20 20" width="16" height="16" fill="currentColor" aria-hidden="true">
+                    <path
+                      d="M10 1.8l2.47 5.01 5.53.8-4 3.9.94 5.51L10 14.42l-4.94 2.6.94-5.51-4-3.9 5.53-.8L10 1.8Z"
+                    />
+                  </svg>
+                  <span>Star Maskerade on GitHub</span>
+                  <span class="star-count-pill" data-star-count hidden></span>
+                </a>
+                <a
+                  class="text-link"
+                  href="https://docs.brew.sh/Acceptable-Casks#finding-a-home-for-your-cask"
+                  rel="noopener noreferrer"
+                >
+                  Homebrew cask criteria
+                </a>
+              </div>
+            </div>
+
+            <div class="homebrew-preview" aria-label="Planned Homebrew install command">
+              <p class="homebrew-preview-eyebrow">Planned Homebrew command</p>
+              <div class="code-box homebrew-code-box">
+                <code>brew install --cask maskerade</code>
+              </div>
+              <p class="homebrew-preview-note">
+                The cask formula and automated release workflow are already ready. Only the GitHub
+                star threshold stands in the way.
+              </p>
+            </div>
           </article>
 
           <details class="source-details">
@@ -765,10 +847,10 @@
         <div class="footer-brand">
           <span class="brand-name">Maskerade</span>
           <span class="footer-sep" aria-hidden="true">·</span>
-          <span>macOS 26.0+ · Built with Swift 6</span>
+          <span>Free &amp; open source · macOS 26.0+ · Swift 6</span>
         </div>
         <nav class="footer-links" aria-label="Footer">
-          <a href="https://github.com/tsndr/Maskerade">GitHub</a>
+          <a href="https://github.com/tsndr/Maskerade">Star on GitHub</a>
           <a href="https://github.com/tsndr/Maskerade/releases">Releases</a>
           <a href="https://github.com/tsndr/Maskerade/issues">Issues</a>
           <a href="https://github.com/tsndr/Maskerade/blob/main/LICENSE">License</a>

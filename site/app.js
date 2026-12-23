@@ -7,6 +7,13 @@ import {
   resolveLatestRelease,
   writeCachedRelease,
 } from "./lib/release-resolver.js";
+import {
+  REPO_API_URL,
+  formatHomebrewStarProgress,
+  readCachedRepoStats,
+  resolveRepoStats,
+  writeCachedRepoStats,
+} from "./lib/repo-stats.js";
 
 const THEME_STORAGE_KEY = "maskerade-theme";
 const SAFE_ASSET_FILENAME_RE = /^[A-Za-z0-9._-]+$/;
@@ -293,7 +300,96 @@ async function initLatestRelease() {
   }
 }
 
+async function initRepoStars() {
+  const starCountBadges = Array.from(document.querySelectorAll("[data-star-count]"));
+  const homebrewBadge = document.querySelector("[data-homebrew-badge]");
+  const homebrewProgressWrap = document.querySelector("[data-homebrew-progress]");
+  const homebrewProgressBar = document.querySelector("[data-homebrew-progressbar]");
+  const homebrewFill = document.querySelector("[data-homebrew-fill]");
+  const homebrewProgressText = document.querySelector("[data-homebrew-progress-text]");
+
+  function applyStats(stats) {
+    const progress = formatHomebrewStarProgress(stats.stars);
+    if (!progress) {
+      return;
+    }
+
+    if (progress.stars > 0) {
+      const formattedCount = progress.stars.toLocaleString("en-US");
+      for (const badge of starCountBadges) {
+        badge.textContent = formattedCount;
+        badge.hidden = false;
+      }
+    }
+
+    if (homebrewBadge) {
+      homebrewBadge.textContent = progress.badgeText;
+      homebrewBadge.classList.toggle("badge-green", progress.reachedCommunityGoal);
+      homebrewBadge.classList.toggle("badge-amber", !progress.reachedCommunityGoal);
+    }
+
+    if (homebrewProgressBar) {
+      homebrewProgressBar.setAttribute("aria-valuemax", String(progress.target));
+      homebrewProgressBar.setAttribute(
+        "aria-valuenow",
+        String(Math.min(progress.stars, progress.target)),
+      );
+    }
+
+    if (homebrewFill) {
+      homebrewFill.style.setProperty("--progress", `${progress.percent}%`);
+    }
+
+    if (homebrewProgressText) {
+      homebrewProgressText.textContent = progress.progressText;
+    }
+
+    if (homebrewProgressWrap) {
+      homebrewProgressWrap.hidden = false;
+    }
+  }
+
+  const storage = getSessionStorage();
+  const cached = readCachedRepoStats(storage);
+  if (cached) {
+    applyStats(cached);
+    return;
+  }
+
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  const timeoutId = controller
+    ? window.setTimeout(() => controller.abort(), RELEASE_FETCH_TIMEOUT_MS)
+    : null;
+
+  try {
+    const fetchOptions = {
+      headers: { Accept: "application/vnd.github+json" },
+    };
+    if (controller) {
+      fetchOptions.signal = controller.signal;
+    }
+
+    const response = await fetch(REPO_API_URL, fetchOptions);
+    if (!response.ok) {
+      return;
+    }
+    const payload = await response.json();
+    const stats = resolveRepoStats(payload);
+    if (stats) {
+      writeCachedRepoStats(storage, payload);
+      applyStats(stats);
+    }
+  } catch {
+    // Keep static Homebrew goal copy on network, timeout, or rate-limit errors.
+  } finally {
+    if (timeoutId !== null) {
+      window.clearTimeout(timeoutId);
+    }
+  }
+}
+
 initThemeSwitcher();
 initBeforeAfterSlider();
 initCopyButtons();
 initLatestRelease();
+initRepoStars();
