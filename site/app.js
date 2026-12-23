@@ -17,6 +17,7 @@ import {
 } from "./lib/release-resolver.js";
 
 const THEME_STORAGE_KEY = "maskerade-theme";
+const SAFE_ASSET_FILENAME_RE = /^[A-Za-z0-9._-]+$/;
 const colorSchemeQuery = window.matchMedia
   ? window.matchMedia("(prefers-color-scheme: dark)")
   : { matches: true, addEventListener: null };
@@ -185,10 +186,9 @@ function createCheckIcon() {
   return svg;
 }
 
-function createMenuBarStrip(display, barHeightPct) {
+function createMenuBarStrip(display) {
   const bar = document.createElement("div");
   bar.className = "preview-menubar";
-  bar.style.height = `${barHeightPct.toFixed(2)}%`;
 
   const left = document.createElement("div");
   left.className = "preview-bar-dots";
@@ -221,6 +221,7 @@ function renderMultiDisplayStudio() {
   const stage = document.getElementById("preview-stage");
   const thumb = document.getElementById("popover-thumb");
   const filenameEl = document.getElementById("popover-filename");
+  const sourcePillEl = document.getElementById("popover-source-pill");
   const listEl = document.getElementById("popover-display-list");
   if (!stage || !thumb || !filenameEl || !listEl) {
     return;
@@ -234,6 +235,9 @@ function renderMultiDisplayStudio() {
 
   applyWallpaperSurface(thumb, wallpaper);
   filenameEl.textContent = wallpaper.filename;
+  if (sourcePillEl) {
+    sourcePillEl.textContent = wallpaper.id === "custom" ? "Local only" : "Built-in preset";
+  }
 
   const isSingle = displays.length === 1;
 
@@ -257,11 +261,13 @@ function renderMultiDisplayStudio() {
     screen.className = "preview-screen";
 
     const barHeightPct = geo.barPercent * 1.65;
-    const bar = createMenuBarStrip(display, barHeightPct);
+    const minBarPx = display.hasNotch ? 15 : 12;
+    screen.style.setProperty("--bar-h", `max(${barHeightPct.toFixed(2)}%, ${minBarPx}px)`);
+
+    const bar = createMenuBarStrip(display);
 
     const canvas = document.createElement("div");
     canvas.className = "preview-canvas";
-    canvas.style.top = `${barHeightPct.toFixed(2)}%`;
     canvas.style.borderRadius = `${Math.max(geo.cornerPercentX * 1.4, 2.2).toFixed(2)}% / ${Math.max(
       geo.cornerPercentY * 1.4,
       3.2,
@@ -452,6 +458,8 @@ async function initLatestRelease() {
   const installDownloadText = document.getElementById("install-download-text");
   const releaseMeta = document.getElementById("release-meta");
   const releaseNotesLink = document.querySelector("[data-release-notes-link]");
+  const checksumCode = document.querySelector("[data-checksum-code]");
+  const checksumCopyBtn = document.querySelector("[data-checksum-copy]");
 
   function applyRelease(release) {
     for (const link of downloadLinks) {
@@ -478,6 +486,16 @@ async function initLatestRelease() {
 
     if (releaseMeta) {
       releaseMeta.textContent = presentation.metaText;
+    }
+
+    if (release.assetName && SAFE_ASSET_FILENAME_RE.test(release.assetName)) {
+      const checksumCmd = `shasum -a 256 -c ${release.assetName}.sha256`;
+      if (checksumCode) {
+        checksumCode.textContent = checksumCmd;
+      }
+      if (checksumCopyBtn) {
+        checksumCopyBtn.dataset.copyText = checksumCmd;
+      }
     }
   }
 

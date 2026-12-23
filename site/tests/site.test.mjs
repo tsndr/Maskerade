@@ -578,4 +578,68 @@ test("site static integrity checks", (t) => {
   assert.doesNotMatch(html, /\bdata-download-label\b/, "Dead data-download-label attribute found");
   assert.match(html, /\brole\s*=\s*["']slider["']/i, 'Missing role="slider"');
   assert.match(html, /\brole\s*=\s*["']tablist["']/i, 'Missing role="tablist"');
+
+  assert.doesNotMatch(html, /<p\b[^>]*\bstyle\s*=/i, "Inline style attribute found on <p> element");
+  assert.match(
+    html,
+    /<p\s+class="source-details-note">/,
+    "Uninstall paragraph should use .source-details-note class",
+  );
+  assert.match(
+    html,
+    /~\/Library\/Application Support\/Maskerade<\/code>/,
+    "Uninstall instructions should include Application Support directory",
+  );
+  assert.match(
+    html,
+    /~\/Library\/Preferences\/dev\.tsndr\.maskerade\.plist<\/code>/,
+    "Uninstall instructions should include preferences plist",
+  );
+
+  assert.match(html, /\bdata-checksum-code\b/, "Missing data-checksum-code attribute");
+  assert.match(html, /\bdata-checksum-copy\b/, "Missing data-checksum-copy attribute");
+
+  assert.match(
+    html,
+    /<path\s+d="M12 17v3"\s*\/>/,
+    "Feature 1 monitor icon missing vertical stand stem",
+  );
+  const feature2Block = html.match(
+    /<div class="feature-icon"[^>]*>((?:(?!<\/div>)[\s\S])*)<\/div>\s*<h3>Continuous 16\.3 pt corners<\/h3>/,
+  );
+  assert.ok(feature2Block, "Could not locate Feature 2 SVG block");
+  const feature2Paths = [...feature2Block[1].matchAll(/<path\s+d="([^"]+)"/g)].map((m) => m[1]);
+  assert.ok(feature2Paths.length >= 1, "Feature 2 SVG must contain path elements");
+  assert.ok(
+    /[Zz]\s*$/.test(feature2Paths[0]),
+    `Feature 2 outer SVG path must be closed (ending with Z): ${feature2Paths[0]}`,
+  );
+
+  assert.match(html, /id="popover-source-pill">Built-in preset</, "Preset pill should default to Built-in preset");
+  assert.doesNotMatch(html, /—/, "Em dash found in site/index.html");
+});
+
+test("site stylesheet and app hygiene checks", () => {
+  const css = fs.readFileSync(path.join(SITE_DIR, "styles.css"), "utf8");
+  const appJs = fs.readFileSync(path.join(SITE_DIR, "app.js"), "utf8");
+
+  assert.doesNotMatch(css, /--accent-coral\b/, "Unused --accent-coral custom property found");
+  assert.doesNotMatch(css, /--bg-elevated\b/, "Unused --bg-elevated custom property found");
+  assert.match(css, /--compare-border\s*:/, "Missing --compare-border custom property");
+  assert.match(css, /\.studio-body\s*\{[^}]*align-items:\s*start;/s, ".studio-body should use align-items: start");
+  assert.match(css, /\.preview-screen\s*\{[^}]*border-radius:\s*3px;/s, ".preview-screen should use 3px border-radius");
+  assert.match(
+    css,
+    /\.source-details-body\s+p\s*\{[^}]*overflow-wrap:\s*anywhere;/s,
+    ".source-details-body p should wrap long paths",
+  );
+  assert.match(
+    css,
+    /\.source-details-body\s+code\s*\{[^}]*overflow-wrap:\s*anywhere;/s,
+    ".source-details-body code should wrap long paths",
+  );
+  assert.match(appJs, /data-checksum-code/, "app.js should sync data-checksum-code");
+  assert.match(appJs, /data-checksum-copy/, "app.js should sync data-checksum-copy");
+  assert.doesNotMatch(css, /—/, "Em dash found in site/styles.css");
+  assert.doesNotMatch(appJs, /—/, "Em dash found in site/app.js");
 });

@@ -33,7 +33,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/popover-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/popover-light.png">
-    <img src="docs/assets/popover-dark.png" width="560" alt="Maskerade menu bar popover">
+    <img src="docs/assets/popover-dark.png" width="560" height="500" alt="Maskerade menu bar popover">
   </picture>
 </p>
 
@@ -48,7 +48,7 @@ If you like masking your macOS wallpapers with a pure-black menu bar strip and r
 Explore the interactive multi-display preview on the [Maskerade website](https://tsndr.github.io/Maskerade/).
 
 <p align="center">
-  <img src="docs/assets/multi-display-showcase.png" width="820" alt="Per-display wallpaper masking on Built-in Retina Display and Studio Display">
+  <img src="docs/assets/multi-display-showcase.png" width="820" height="363" alt="Per-display wallpaper masking on Built-in Retina Display and Studio Display">
 </p>
 
 ---
@@ -56,11 +56,11 @@ Explore the interactive multi-display preview on the [Maskerade website](https:/
 ## Features
 
 - **Per-display geometry & menu bar detection:** Measures each screen's exact pixel dimensions, backing scale factor, notch safe area (`safeAreaInsets.top`), `visibleFrame`, and on-screen menu bar windows (`kCGMainMenuWindowLevelKey`).
-- **Apple continuous rounded corners:** Renders a pure-black menu bar strip and masks all four wallpaper corners using Apple's continuous corner Bezier curve (`16.3 pt`, scaled per display) while preserving wide-gamut / HDR RGB color spaces and EXIF orientation.
+- **Apple continuous rounded corners:** Renders a pure-black menu bar strip and masks all four wallpaper corners using Apple's continuous corner Bezier curve (`16.3 pt`, scaled per display), preserving wide-gamut RGB color spaces (like Display P3) and EXIF orientation while safely mapping extended-range / HDR inputs to 8-bit Display P3.
 - **Every virtual desktop (Space) in sync:** Updates all connected displays across every Space in a single batched pass, and watches Space switches to catch newly created Spaces automatically.
 - **Hot-plug, wake, full-screen & lock aware:** Debounces display connect/disconnect, scaling, arrangement, and wake events so Thunderbolt docks and clamshell transitions settle cleanly with zero thrashing. Events triggered while locked or in full-screen are handled safely without jarring transitions.
-- **Fast cache & zero unnecessary flashes:** Rendered wallpapers are cached by source SHA-256 prefix and display geometry for instant monitor reconnection. Cache hits skip re-rendering and UI state flashes, and if `Index.plist` is already in sync on launch or wake, Maskerade skips restarting `WallpaperAgent` completely.
-- **Stays out of your way:** Supports **Launch at Login** (`SMAppService`) and **Hide menubar icon** (keeps running silently in the background; open Maskerade again from Spotlight or Finder to bring the icon back).
+- **Fast cache & zero unnecessary flashes:** Rendered wallpapers are cached by source SHA-256 prefix and display geometry for instant monitor reconnection, and displays sharing identical geometry deduplicate to a single render. Cache hits skip re-rendering and UI state flashes, and if `Index.plist` is already in sync on launch or wake, Maskerade skips restarting `WallpaperAgent` completely.
+- **Stays out of your way:** Opens centered beneath its menu bar icon when space allows (clamping cleanly at screen edges), and supports **Launch at Login** (`SMAppService`) and **Hide menubar icon** (keeps running silently in the background; open Maskerade again from Spotlight or Finder to bring the icon back).
 
 ---
 
@@ -105,7 +105,7 @@ Available commands:
   help           List available commands
   project        Generate Maskerade.xcodeproj with XcodeGen
   build          Build Debug configuration
-  release        Build Release configuration
+  release        Build universal Release configuration
   package        Build local ad-hoc universal DMG
   test           Run unit tests
   test-release   Run release pipeline tests
@@ -193,7 +193,7 @@ rm -f "$HOME/Library/Preferences/dev.tsndr.maskerade.plist"
 │   ├── Display/                  # DisplayProfile, DisplayInspector, DisplayMonitor
 │   ├── Rendering/                # WallpaperRenderer (CoreGraphics / ImageIO)
 │   ├── System/                   # LoginItemManager (SMAppService)
-│   ├── UI/                       # MenuBarView
+│   ├── UI/                       # MenuBarView, MenuBarWindowPositioner
 │   └── Wallpaper/                # SourceStore, IndexPlistStore, WallpaperApplier
 └── Tests/                        # Unit tests for rendering, geometry, plist & store
 ```
