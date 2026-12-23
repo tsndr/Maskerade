@@ -1,13 +1,20 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
-  <!-- Minimalist macOS menu bar indicators centered inside the top black strip -->
-  <g fill="#FFFFFF" fill-opacity="0.76">
-    <!-- Left menu pills -->
-    <rect x="184" y="96" width="96" height="34" rx="17"/>
-    <rect x="304" y="96" width="58" height="34" rx="17" fill-opacity="0.54"/>
+  <!-- Left: macOS menu bar items -->
+  <rect x="182" y="87" width="78" height="18" rx="9" fill="#FFFFFF" opacity="0.94"/>
+  <rect x="284" y="88.5" width="50" height="15" rx="7.5" fill="#FFFFFF" opacity="0.54"/>
+  <rect x="354" y="88.5" width="44" height="15" rx="7.5" fill="#FFFFFF" opacity="0.54"/>
 
-    <!-- Right status indicators -->
-    <circle cx="674" cy="113" r="17" fill-opacity="0.54"/>
-    <circle cx="728" cy="113" r="17" fill-opacity="0.64"/>
-    <rect x="764" y="96" width="84" height="34" rx="17"/>
-  </g>
+  <!-- Right: Battery, Wi-Fi, Control Center -->
+  <rect x="640.5" y="80.5" width="56" height="31" rx="8.2" fill="none" stroke="#FFFFFF" stroke-width="5.2" opacity="0.68"/>
+  <rect x="648.5" y="88.5" width="38" height="15" rx="3.8" fill="#FFFFFF" opacity="0.94"/>
+  <rect x="701.5" y="90" width="5" height="12" rx="2.5" fill="#FFFFFF" opacity="0.58"/>
+
+  <path d="M 729.5 87 A 31 31 0 0 1 774.5 87" fill="none" stroke="#FFFFFF" stroke-linecap="round" stroke-width="6.2" opacity="0.92"/>
+  <path d="M 739.2 98 A 17.5 17.5 0 0 1 764.8 98" fill="none" stroke="#FFFFFF" stroke-linecap="round" stroke-width="6.2" opacity="0.92"/>
+  <circle cx="752" cy="109" r="4.6" fill="#FFFFFF" opacity="0.95"/>
+
+  <rect x="802" y="79" width="40" height="14.5" rx="7.25" fill="#FFFFFF" opacity="0.36"/>
+  <circle cx="809.25" cy="86.25" r="5.8" fill="#FFFFFF" opacity="0.95"/>
+  <rect x="802" y="98.5" width="40" height="14.5" rx="7.25" fill="#FFFFFF" opacity="0.36"/>
+  <circle cx="834.75" cy="105.75" r="5.8" fill="#FFFFFF" opacity="0.95"/>
 </svg>

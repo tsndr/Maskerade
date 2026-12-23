@@ -17,7 +17,7 @@
       "specular": true,
       "translucency": {
         "enabled": true,
-        "value": 0.15
+        "value": 0.12
       }
     },
     {
@@ -29,12 +29,12 @@
       ],
       "shadow": {
         "kind": "neutral",
-        "opacity": 0.35
+        "opacity": 0.0
       },
-      "specular": true,
+      "specular": false,
       "translucency": {
-        "enabled": true,
-        "value": 0.55
+        "enabled": false,
+        "value": 0
       }
     }
   ],
