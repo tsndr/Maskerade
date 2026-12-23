@@ -548,6 +548,89 @@ final class IndexPlistStoreTests: XCTestCase {
         XCTAssertEqual(try store.apply(assignments: ["UUID-A": symlinkImageURL], force: false), .alreadyInSync)
     }
 
+    func testNativeShuffleWritesMultiChoiceAndSwiftDurationAndDetectsChanges() throws {
+        let oldURL = URL(fileURLWithPath: "/System/Library/Old.heic")
+        try writeFixturePlist(
+            systemDefaultURL: oldURL,
+            displayUUIDs: ["UUID-BUILTIN", "UUID-EXTERNAL"],
+            spaces: [
+                "SPACE-1": ["UUID-BUILTIN", "UUID-EXTERNAL"],
+                "SPACE-2": ["UUID-BUILTIN", "UUID-EXTERNAL"],
+            ]
+        )
+
+        let builtInSingle = URL(fileURLWithPath: "/tmp/builtin_single.png")
+        let extA = URL(fileURLWithPath: "/tmp/ext_a.png")
+        let extB = URL(fileURLWithPath: "/tmp/ext_b.png")
+        let extC = URL(fileURLWithPath: "/tmp/ext_c.png")
+
+        let store = IndexPlistStore(plistURL: plistURL)
+        let mixedAssignments: [String: DisplayWallpaperAssignment] = [
+            "UUID-BUILTIN": .single(builtInSingle),
+            "UUID-EXTERNAL": .shuffle(
+                urls: [extA, extB],
+                settings: ShuffleSettings(interval: .every30Minutes, order: .sequential)
+            ),
+        ]
+
+        XCTAssertFalse(try store.isInSync(assignments: mixedAssignments))
+        XCTAssertEqual(try store.apply(assignments: mixedAssignments, force: false), .updated)
+
+        // Verify exact binary plist round-trip for Shuffle Type and 1800s Swift Duration attoseconds.
+        let root = try readRawPlist()
+        let displays = try XCTUnwrap(root["Displays"] as? NSDictionary)
+        let extEntry = try XCTUnwrap(displays["UUID-EXTERNAL"] as? NSDictionary)
+        let extracted = try XCTUnwrap(IndexPlistStore.extractDesktopState(from: extEntry))
+        XCTAssertEqual(extracted.imageURLStrings, [extA.absoluteString, extB.absoluteString])
+        XCTAssertEqual(extracted.shuffleType, "afterDuration")
+        XCTAssertEqual(extracted.durationHigh, 97)
+        XCTAssertEqual(extracted.durationLow, 10_665_824_850_173_493_248)
+
+        // Single-image extractor returns nil for shuffle entries so legacy checks never false-positive.
+        XCTAssertNil(IndexPlistStore.extractImageURLString(from: extEntry))
+
+        let builtInEntry = try XCTUnwrap(displays["UUID-BUILTIN"] as? NSDictionary)
+        XCTAssertEqual(IndexPlistStore.extractImageURLString(from: builtInEntry), builtInSingle.absoluteString)
+
+        // Idempotent when unchanged.
+        XCTAssertTrue(try store.isInSync(assignments: mixedAssignments))
+        XCTAssertEqual(try store.apply(assignments: mixedAssignments, force: false), .alreadyInSync)
+
+        // Changing interval marks out-of-sync and updates cleanly.
+        let hourlyAssignments: [String: DisplayWallpaperAssignment] = [
+            "UUID-BUILTIN": .single(builtInSingle),
+            "UUID-EXTERNAL": .shuffle(
+                urls: [extA, extB],
+                settings: ShuffleSettings(interval: .everyHour, order: .sequential)
+            ),
+        ]
+        XCTAssertFalse(try store.isInSync(assignments: hourlyAssignments))
+        XCTAssertEqual(try store.apply(assignments: hourlyAssignments, force: false), .updated)
+        XCTAssertTrue(try store.isInSync(assignments: hourlyAssignments))
+
+        // Adding a third image or switching to onWake triggers an update.
+        let wakeAssignments: [String: DisplayWallpaperAssignment] = [
+            "UUID-BUILTIN": .single(builtInSingle),
+            "UUID-EXTERNAL": .shuffle(
+                urls: [extA, extB, extC],
+                settings: ShuffleSettings(interval: .onWake, order: .random)
+            ),
+        ]
+        XCTAssertFalse(try store.isInSync(assignments: wakeAssignments))
+        XCTAssertEqual(try store.apply(assignments: wakeAssignments, force: false), .updated)
+        XCTAssertTrue(try store.isInSync(assignments: wakeAssignments))
+        XCTAssertEqual(try store.apply(assignments: wakeAssignments, force: false), .alreadyInSync)
+
+        let wakeRoot = try readRawPlist()
+        let wakeDisplays = try XCTUnwrap(wakeRoot["Displays"] as? NSDictionary)
+        let wakeExtEntry = try XCTUnwrap(wakeDisplays["UUID-EXTERNAL"] as? NSDictionary)
+        let wakeState = try XCTUnwrap(IndexPlistStore.extractDesktopState(from: wakeExtEntry))
+        XCTAssertEqual(wakeState.shuffleType, "onWake")
+        XCTAssertNil(wakeState.durationHigh)
+        XCTAssertNil(wakeState.durationLow)
+        XCTAssertEqual(Set(wakeState.imageURLStrings), Set([extA.absoluteString, extB.absoluteString, extC.absoluteString]))
+    }
+
     // MARK: - Helpers
 
     private func writeRawPlist(_ root: [String: Any]) throws {

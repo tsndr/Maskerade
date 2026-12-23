@@ -143,8 +143,12 @@ private final class MockWallpaperRenderer: WallpaperRendering, Sendable {
 
 private final class MockWallpaperApplier: WallpaperApplying, Sendable {
     struct ApplyCall: Equatable, Sendable {
-        let assignments: [String: URL]
+        let displayAssignments: [String: DisplayWallpaperAssignment]
         let force: Bool
+
+        var assignments: [String: URL] {
+            displayAssignments.compactMapValues(\.primaryURL)
+        }
     }
 
     private struct State: Sendable {
@@ -154,6 +158,7 @@ private final class MockWallpaperApplier: WallpaperApplying, Sendable {
         var restoreError: MockTestError?
         var applyCalls: [ApplyCall] = []
         var catchUpCalls: [ApplyCall] = []
+        var activeSpaceCalls: [([String: URL], Bool)] = []
         var restoreCalls: Int = 0
     }
 
@@ -169,6 +174,10 @@ private final class MockWallpaperApplier: WallpaperApplying, Sendable {
 
     var catchUpCalls: [ApplyCall] {
         state.withLock { $0.catchUpCalls }
+    }
+
+    var activeSpaceCalls: [([String: URL], Bool)] {
+        state.withLock { $0.activeSpaceCalls }
     }
 
     var restoreCalls: Int {
@@ -197,9 +206,12 @@ private final class MockWallpaperApplier: WallpaperApplying, Sendable {
         }
     }
 
-    func applyAllSpaces(assignments: [String: URL], force: Bool) async -> WallpaperApplyMode {
+    func applyAllSpaces(
+        assignments: [String: DisplayWallpaperAssignment],
+        force: Bool
+    ) async -> WallpaperApplyMode {
         state.withLock { state in
-            state.applyCalls.append(ApplyCall(assignments: assignments, force: force))
+            state.applyCalls.append(ApplyCall(displayAssignments: assignments, force: force))
             if state.setsBackupOnApply {
                 state.hasBackup = true
             }
@@ -208,10 +220,24 @@ private final class MockWallpaperApplier: WallpaperApplying, Sendable {
     }
 
     @MainActor
-    func catchUpActiveSpace(assignments: [String: URL], force: Bool) {
+    @discardableResult
+    func catchUpActiveSpace(
+        assignments: [String: DisplayWallpaperAssignment],
+        force: Bool
+    ) -> Set<String> {
         state.withLock { state in
-            state.catchUpCalls.append(ApplyCall(assignments: assignments, force: force))
+            state.catchUpCalls.append(ApplyCall(displayAssignments: assignments, force: force))
         }
+        return []
+    }
+
+    @MainActor
+    @discardableResult
+    func applyActiveSpace(assignments: [String: URL], force: Bool) -> Set<String> {
+        state.withLock { state in
+            state.activeSpaceCalls.append((assignments, force))
+        }
+        return []
     }
 
     func restoreBackup() async throws {
@@ -1378,5 +1404,170 @@ final class WallpaperCoordinatorTests: XCTestCase {
 
         let didLoadPreview = await waitUntil { harness.coordinator.previewImage != nil }
         XCTAssertTrue(didLoadPreview)
+    }
+
+    // MARK: - Per-Display Overrides & Multi-Wallpaper Shuffle Flows
+
+    @MainActor
+    func testPerDisplayOverridesAndShufflePlaylistsRenderDeduplicatedAndPersistAcrossReconnect() async throws {
+        let builtIn = makeDisplay(
+            id: 1,
+            uuid: "DISP-BUILTIN",
+            name: "Built-in Retina",
+            width: 3456,
+            height: 2234,
+            scale: 2.0,
+            menuBarHeightPx: 74,
+            isBuiltIn: true
+        )
+        let external = makeDisplay(
+            id: 2,
+            uuid: "DISP-EXTERNAL",
+            name: "Studio Display",
+            width: 5120,
+            height: 2880,
+            scale: 2.0,
+            menuBarHeightPx: 50,
+            isBuiltIn: false
+        )
+
+        let harness = try makeHarness(displays: [builtIn, external])
+        defer { harness.cleanup() }
+
+        let defaultImgURL = harness.tempDir.appendingPathComponent("default.png")
+        let extImg1URL = harness.tempDir.appendingPathComponent("ext1.png")
+        let extImg2URL = harness.tempDir.appendingPathComponent("ext2.png")
+        try writeColoredPNG(to: defaultImgURL, r: 0.1, g: 0.2, b: 0.9)
+        try writeColoredPNG(to: extImg1URL, r: 0.9, g: 0.2, b: 0.1)
+        try writeColoredPNG(to: extImg2URL, r: 0.1, g: 0.8, b: 0.2)
+
+        // Set shared default to defaultImgURL.
+        harness.coordinator.importWallpapers(from: [defaultImgURL], append: false, for: .allDisplays)
+        let didApplyDefault = await waitUntil {
+            !harness.coordinator.isSyncing && harness.applier.applyCalls.count == 1
+        }
+        XCTAssertTrue(didApplyDefault)
+
+        // Customize external display with a 2-image shuffle playlist.
+        harness.coordinator.selectScope(.display(uuid: external.uuid))
+        harness.coordinator.importWallpapers(from: [extImg1URL, extImg2URL], append: false, for: .display(uuid: external.uuid))
+        let didApplyOverride = await waitUntil {
+            !harness.coordinator.isSyncing && harness.applier.applyCalls.count == 2
+        }
+        XCTAssertTrue(didApplyOverride)
+        XCTAssertTrue(harness.coordinator.hasOverride(for: external.uuid))
+        XCTAssertFalse(harness.coordinator.hasOverride(for: builtIn.uuid))
+        XCTAssertEqual(harness.coordinator.effectiveAssetCount(for: builtIn.uuid), 1)
+        XCTAssertEqual(harness.coordinator.effectiveAssetCount(for: external.uuid), 2)
+
+        let secondCall = try XCTUnwrap(harness.applier.applyCalls.last)
+        guard case .single = secondCall.displayAssignments[builtIn.uuid] else {
+            XCTFail("Expected built-in display to receive a single wallpaper")
+            return
+        }
+        guard case let .shuffle(extURLs, extSettings) = secondCall.displayAssignments[external.uuid] else {
+            XCTFail("Expected external display to receive a shuffle assignment")
+            return
+        }
+        XCTAssertEqual(extURLs.count, 2)
+        XCTAssertEqual(extSettings, ShuffleSettings(interval: .every30Minutes, order: .random))
+
+        // Update shuffle interval and order for external display.
+        harness.coordinator.updateShuffleInterval(.everyHour, for: .display(uuid: external.uuid))
+        let didUpdateInterval = await waitUntil {
+            !harness.coordinator.isSyncing && harness.applier.applyCalls.count == 3
+        }
+        XCTAssertTrue(didUpdateInterval)
+        if case let .shuffle(_, updatedSettings) = harness.applier.applyCalls.last?.displayAssignments[external.uuid] {
+            XCTAssertEqual(updatedSettings.interval, .everyHour)
+        } else {
+            XCTFail("Expected shuffle assignment after interval update")
+        }
+
+        // Disconnect external display: selectedScope falls back to .allDisplays, override stays persisted.
+        harness.inspector.displays = [builtIn]
+        await harness.coordinator.reconcile(force: false)
+        XCTAssertEqual(harness.coordinator.selectedScope, .allDisplays)
+        XCTAssertTrue(harness.coordinator.hasOverride(for: external.uuid))
+
+        // Reconnect external display: override is restored cleanly from cache with zero new renders.
+        let renderCountBeforeReconnect = harness.renderer.renderCalls.count
+        harness.inspector.displays = [builtIn, external]
+        await harness.coordinator.reconcile(force: false)
+        XCTAssertEqual(harness.renderer.renderCalls.count, renderCountBeforeReconnect)
+        if case let .shuffle(reconnectedURLs, _) = harness.applier.applyCalls.last?.displayAssignments[external.uuid] {
+            XCTAssertEqual(reconnectedURLs, extURLs)
+        } else {
+            XCTFail("Expected external display override to be re-applied on reconnect")
+        }
+
+        // Removing the override reverts external display to shared default.
+        let applyCountBeforeRevert = harness.applier.applyCalls.count
+        harness.coordinator.useDefaultForDisplay(external.uuid)
+        let didRevert = await waitUntil {
+            !harness.coordinator.isSyncing
+                && !harness.coordinator.hasOverride(for: external.uuid)
+                && harness.applier.applyCalls.count == applyCountBeforeRevert + 1
+        }
+        XCTAssertTrue(didRevert)
+        guard case .single = harness.applier.applyCalls.last?.displayAssignments[external.uuid] else {
+            XCTFail("Expected external display to revert to single default wallpaper")
+            return
+        }
+    }
+
+    @MainActor
+    func testRemovingLastAssetFromOverrideRevertsDisplayToDefault() async throws {
+        let builtIn = makeDisplay(id: 1, uuid: "DISP-A", name: "Built-in", isBuiltIn: true)
+        let external = makeDisplay(id: 2, uuid: "DISP-B", name: "External", isBuiltIn: false)
+
+        let harness = try makeHarness(displays: [builtIn, external])
+        defer { harness.cleanup() }
+
+        let imgA = harness.tempDir.appendingPathComponent("a.png")
+        let imgB = harness.tempDir.appendingPathComponent("b.png")
+        try writeColoredPNG(to: imgA, r: 0.2, g: 0.3, b: 0.4)
+        try writeColoredPNG(to: imgB, r: 0.8, g: 0.7, b: 0.1)
+
+        harness.coordinator.importWallpapers(from: [imgA], append: false, for: .allDisplays)
+        _ = await waitUntil { !harness.coordinator.isSyncing && harness.applier.applyCalls.count == 1 }
+
+        harness.coordinator.importWallpapers(from: [imgB], append: false, for: .display(uuid: external.uuid))
+        _ = await waitUntil { !harness.coordinator.isSyncing && harness.applier.applyCalls.count == 2 }
+        XCTAssertTrue(harness.coordinator.hasOverride(for: external.uuid))
+
+        let overrideAssetID = try XCTUnwrap(harness.coordinator.library.displayOverrides[external.uuid]?.assetIDs.first)
+        harness.coordinator.removeAsset(overrideAssetID, from: .display(uuid: external.uuid))
+
+        let didRevert = await waitUntil {
+            !harness.coordinator.isSyncing
+                && !harness.coordinator.hasOverride(for: external.uuid)
+                && harness.applier.applyCalls.count == 3
+        }
+        XCTAssertTrue(didRevert)
+        XCTAssertEqual(harness.coordinator.effectiveAssetCount(for: external.uuid), 1)
+    }
+
+    private func writeColoredPNG(to url: URL, r: CGFloat, g: CGFloat, b: CGFloat) throws {
+        let space = CGColorSpace(name: CGColorSpace.sRGB)!
+        let ctx = try XCTUnwrap(
+            CGContext(
+                data: nil,
+                width: 16,
+                height: 16,
+                bitsPerComponent: 8,
+                bytesPerRow: 64,
+                space: space,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            )
+        )
+        ctx.setFillColor(red: r, green: g, blue: b, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: 16, height: 16))
+        let image = try XCTUnwrap(ctx.makeImage())
+        let destination = try XCTUnwrap(
+            CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil)
+        )
+        CGImageDestinationAddImage(destination, image, nil)
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
     }
 }

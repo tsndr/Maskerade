@@ -252,6 +252,53 @@ final class WallpaperApplierTests: XCTestCase {
         XCTAssertTrue(remaining.isEmpty)
     }
 
+    @MainActor
+    func testCatchUpActiveSpacePreservesNativeShuffleAndDetectsUnmaskedNewSpace() throws {
+        guard let screen = NSScreen.screens.first else {
+            throw XCTSkip("No NSScreen available in test environment")
+        }
+
+        let img1 = tempDir.appendingPathComponent("shuffle1.png")
+        let img2 = tempDir.appendingPathComponent("shuffle2.png")
+        let unmasked = tempDir.appendingPathComponent("system_default.heic")
+        try Data("1".utf8).write(to: img1)
+        try Data("2".utf8).write(to: img2)
+
+        let inspector = MockDisplayInspector(screensByUUID: ["UUID-A": screen])
+        let shuffleAssignment: [String: DisplayWallpaperAssignment] = [
+            "UUID-A": .shuffle(urls: [img1, img2], settings: ShuffleSettings(interval: .every30Minutes, order: .random)),
+        ]
+
+        // When current Space already shows img2 from the shuffle set, catch-up is a no-op.
+        let matchingRecorder = DesktopApplyRecorder()
+        let matchingApplier = WallpaperApplier(
+            indexPlistStore: IndexPlistStore(plistURL: plistURL),
+            wallpaperCacheDirectory: cacheDir,
+            displayInspector: inspector,
+            desktopImageURLForScreen: { _ in img2 },
+            setDesktopImage: { url, _, _ in matchingRecorder.appliedURLs.append(url) }
+        )
+
+        let needingSyncWhenValid = matchingApplier.catchUpActiveSpace(assignments: shuffleAssignment, force: false)
+        XCTAssertTrue(needingSyncWhenValid.isEmpty)
+        XCTAssertTrue(matchingRecorder.appliedURLs.isEmpty)
+
+        // When a newly created Space has an unrelated unmasked wallpaper, catch-up masks immediately
+        // and reports the UUID as needing an Index.plist re-sync.
+        let newSpaceRecorder = DesktopApplyRecorder()
+        let newSpaceApplier = WallpaperApplier(
+            indexPlistStore: IndexPlistStore(plistURL: plistURL),
+            wallpaperCacheDirectory: cacheDir,
+            displayInspector: inspector,
+            desktopImageURLForScreen: { _ in unmasked },
+            setDesktopImage: { url, _, _ in newSpaceRecorder.appliedURLs.append(url) }
+        )
+
+        let needingSyncWhenUnmasked = newSpaceApplier.catchUpActiveSpace(assignments: shuffleAssignment, force: false)
+        XCTAssertEqual(needingSyncWhenUnmasked, ["UUID-A"])
+        XCTAssertEqual(newSpaceRecorder.appliedURLs, [img1])
+    }
+
     // MARK: - Helpers
 
     @MainActor

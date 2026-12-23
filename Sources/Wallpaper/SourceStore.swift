@@ -73,6 +73,13 @@ struct SourceWallpaper: Codable, Equatable, Sendable {
 
 struct SourceStore: Sendable {
     static let defaultMaxSourceFileBytes: Int64 = 250 * 1024 * 1024
+    static let defaultMaxPlaylistAssets: Int = 200
+
+    struct ImportResult: Equatable, Sendable {
+        let imported: [SourceWallpaper]
+        let skippedCount: Int
+        let firstErrorDescription: String?
+    }
 
     let baseDirectory: URL
 
@@ -101,39 +108,69 @@ struct SourceStore: Sendable {
         }
     }
 
-    func loadCurrentSource() -> SourceWallpaper? {
-        guard let data = try? Data(contentsOf: metadataURL),
-              let source = try? JSONDecoder().decode(SourceWallpaper.self, from: data)
-        else {
-            return nil
+    func loadLibrary() -> WallpaperLibrary {
+        guard let data = try? Data(contentsOf: metadataURL) else {
+            return .empty
         }
 
-        let fm = FileManager.default
-        if fm.fileExists(atPath: source.storedURL.path) {
-            return source
+        if let decodedV2 = try? JSONDecoder().decode(WallpaperLibrary.self, from: data) {
+            var normalized = decodedV2
+            var resolvedAssets: [String: SourceWallpaper] = [:]
+            for (id, asset) in decodedV2.assets {
+                if let resolved = resolveExistingAsset(asset) {
+                    resolvedAssets[id] = resolved
+                }
+            }
+            normalized.assets = resolvedAssets
+            normalized.pruneUnreferencedAssets()
+            return normalized
         }
 
-        guard !source.storedFileName.isEmpty, !source.storedFileName.contains("/") else {
-            return nil
+        if let legacy = decodeAndResolveLegacySource(from: data) {
+            return WallpaperLibrary(
+                schemaVersion: WallpaperLibrary.currentSchemaVersion,
+                assets: [legacy.sha256Prefix: legacy],
+                defaultPlaylist: WallpaperPlaylist(
+                    assetIDs: [legacy.sha256Prefix],
+                    shuffle: ShuffleSettings()
+                ),
+                displayOverrides: [:]
+            )
         }
 
-        let fallbackURL = sourceDirectory.appendingPathComponent(source.storedFileName, isDirectory: false)
-        guard fm.fileExists(atPath: fallbackURL.path) else {
-            return nil
-        }
-
-        return SourceWallpaper(
-            storedURL: fallbackURL,
-            storedFileName: source.storedFileName,
-            originalFileName: source.originalFileName,
-            originalPath: source.originalPath,
-            sha256Prefix: source.sha256Prefix,
-            outputExtension: source.outputExtension,
-            schemaVersion: source.schemaVersion
-        )
+        return .empty
     }
 
-    func saveSource(
+    func saveLibrary(_ library: WallpaperLibrary) throws {
+        var normalized = library
+        normalized.schemaVersion = WallpaperLibrary.currentSchemaVersion
+        normalized.pruneUnreferencedAssets()
+
+        let fm = FileManager.default
+        if normalized.isEmpty {
+            if fm.fileExists(atPath: metadataURL.path) {
+                try fm.removeItem(at: metadataURL)
+            }
+            pruneSourceFiles(keepingFileNames: [])
+            return
+        }
+
+        try fm.createDirectory(at: baseDirectory, withIntermediateDirectories: true)
+        try fm.createDirectory(at: sourceDirectory, withIntermediateDirectories: true)
+        try fm.createDirectory(at: renderedDirectory, withIntermediateDirectories: true)
+
+        let existingLibrary = (try? Data(contentsOf: metadataURL))
+            .flatMap { try? JSONDecoder().decode(WallpaperLibrary.self, from: $0) }
+        if existingLibrary != normalized {
+            let encoded = try JSONEncoder().encode(normalized)
+            try encoded.write(to: metadataURL, options: .atomic)
+        }
+
+        let activeFileNames = Set(normalized.assets.values.map(\.storedFileName))
+        pruneSourceFiles(keepingFileNames: activeFileNames)
+    }
+
+    func importAsset(
         from externalURL: URL,
         maxSourceFileBytes: Int64 = SourceStore.defaultMaxSourceFileBytes
     ) throws -> SourceWallpaper {
@@ -196,7 +233,7 @@ struct SourceStore: Sendable {
             tempRemoved = true
         }
 
-        let metadata = SourceWallpaper(
+        return SourceWallpaper(
             storedURL: storedURL,
             storedFileName: storedFileName,
             originalFileName: externalURL.lastPathComponent,
@@ -204,6 +241,74 @@ struct SourceStore: Sendable {
             sha256Prefix: hashPrefix,
             outputExtension: outputExtension
         )
+    }
+
+    func importAssets(
+        from inputURLs: [URL],
+        maxSourceFileBytes: Int64 = SourceStore.defaultMaxSourceFileBytes,
+        maxFiles: Int = SourceStore.defaultMaxPlaylistAssets
+    ) -> ImportResult {
+        let candidateFiles = expandInputURLs(inputURLs)
+        guard !candidateFiles.isEmpty else {
+            return ImportResult(
+                imported: [],
+                skippedCount: 0,
+                firstErrorDescription: "No supported images were found."
+            )
+        }
+
+        var imported: [SourceWallpaper] = []
+        var seenHashes: Set<String> = []
+        var skippedCount = 0
+        var firstError: String?
+
+        for fileURL in candidateFiles {
+            if imported.count >= maxFiles {
+                skippedCount += 1
+                if firstError == nil {
+                    firstError = "Reached the maximum of \(maxFiles) wallpapers per list."
+                }
+                continue
+            }
+
+            do {
+                let asset = try importAsset(from: fileURL, maxSourceFileBytes: maxSourceFileBytes)
+                if seenHashes.insert(asset.sha256Prefix).inserted {
+                    imported.append(asset)
+                }
+            } catch {
+                skippedCount += 1
+                if firstError == nil {
+                    firstError = error.localizedDescription
+                }
+            }
+        }
+
+        return ImportResult(
+            imported: imported,
+            skippedCount: skippedCount,
+            firstErrorDescription: firstError
+        )
+    }
+
+    func loadCurrentSource() -> SourceWallpaper? {
+        guard let data = try? Data(contentsOf: metadataURL) else {
+            return nil
+        }
+
+        if let legacy = decodeAndResolveLegacySource(from: data) {
+            return legacy
+        }
+
+        let library = loadLibrary()
+        return library.defaultPlaylist.assetIDs.first.flatMap { library.assets[$0] }
+    }
+
+    func saveSource(
+        from externalURL: URL,
+        maxSourceFileBytes: Int64 = SourceStore.defaultMaxSourceFileBytes
+    ) throws -> SourceWallpaper {
+        let metadata = try importAsset(from: externalURL, maxSourceFileBytes: maxSourceFileBytes)
 
         let existingMetadata = (try? Data(contentsOf: metadataURL))
             .flatMap { try? JSONDecoder().decode(SourceWallpaper.self, from: $0) }
@@ -212,14 +317,7 @@ struct SourceStore: Sendable {
             try encoded.write(to: metadataURL, options: .atomic)
         }
 
-        if let existing = try? fm.contentsOfDirectory(at: sourceDirectory, includingPropertiesForKeys: nil) {
-            for item in existing {
-                let name = item.lastPathComponent
-                if name.hasPrefix("source_"), name != storedFileName {
-                    try? fm.removeItem(at: item)
-                }
-            }
-        }
+        pruneSourceFiles(keepingFileNames: [metadata.storedFileName])
 
         return metadata
     }
@@ -249,6 +347,10 @@ struct SourceStore: Sendable {
     }
 
     func pruneRenderedCache(keepingHashPrefix activePrefix: String) {
+        pruneRenderedCache(keepingHashPrefixes: [activePrefix])
+    }
+
+    func pruneRenderedCache(keepingHashPrefixes activePrefixes: Set<String>) {
         let fm = FileManager.default
         guard let items = try? fm.contentsOfDirectory(
             at: renderedDirectory,
@@ -257,16 +359,107 @@ struct SourceStore: Sendable {
             return
         }
 
-        let expectedPrefix = "\(activePrefix)_"
+        let expectedPrefixes = activePrefixes.map { "\($0)_" }
         for item in items {
             let name = item.lastPathComponent
             if name.hasPrefix(".") || name.hasSuffix(".tmp") {
                 continue
             }
-            if !name.hasPrefix(expectedPrefix) {
+            if !expectedPrefixes.contains(where: { name.hasPrefix($0) }) {
                 try? fm.removeItem(at: item)
             }
         }
+    }
+
+    func pruneSourceFiles(keepingFileNames activeFileNames: Set<String>) {
+        let fm = FileManager.default
+        guard let existing = try? fm.contentsOfDirectory(
+            at: sourceDirectory,
+            includingPropertiesForKeys: nil
+        ) else {
+            return
+        }
+
+        for item in existing {
+            let name = item.lastPathComponent
+            if name.hasPrefix("source_"), !activeFileNames.contains(name) {
+                try? fm.removeItem(at: item)
+            }
+        }
+    }
+
+    private func decodeAndResolveLegacySource(from data: Data) -> SourceWallpaper? {
+        guard let source = try? JSONDecoder().decode(SourceWallpaper.self, from: data) else {
+            return nil
+        }
+        return resolveExistingAsset(source)
+    }
+
+    private func resolveExistingAsset(_ source: SourceWallpaper) -> SourceWallpaper? {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: source.storedURL.path) {
+            return source
+        }
+
+        guard !source.storedFileName.isEmpty, !source.storedFileName.contains("/") else {
+            return nil
+        }
+
+        let fallbackURL = sourceDirectory.appendingPathComponent(source.storedFileName, isDirectory: false)
+        guard fm.fileExists(atPath: fallbackURL.path) else {
+            return nil
+        }
+
+        return SourceWallpaper(
+            storedURL: fallbackURL,
+            storedFileName: source.storedFileName,
+            originalFileName: source.originalFileName,
+            originalPath: source.originalPath,
+            sha256Prefix: source.sha256Prefix,
+            outputExtension: source.outputExtension,
+            schemaVersion: source.schemaVersion
+        )
+    }
+
+    private func expandInputURLs(_ inputURLs: [URL]) -> [URL] {
+        let fm = FileManager.default
+        var expanded: [URL] = []
+
+        for url in inputURLs {
+            let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            if values?.isDirectory == true && values?.isSymbolicLink != true {
+                guard let entries = try? fm.contentsOfDirectory(
+                    at: url,
+                    includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .isHiddenKey],
+                    options: [.skipsHiddenFiles]
+                ) else {
+                    continue
+                }
+                let sortedFiles = entries
+                    .filter { entry in
+                        let entryValues = try? entry.resourceValues(
+                            forKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey]
+                        )
+                        if entryValues?.isDirectory == true {
+                            return false
+                        }
+                        if entryValues?.isSymbolicLink == true {
+                            let resolved = entry.resolvingSymlinksInPath()
+                            let resolvedValues = try? resolved.resourceValues(forKeys: [.isRegularFileKey])
+                            return resolvedValues?.isRegularFile == true
+                        }
+                        return entryValues?.isRegularFile == true
+                    }
+                    .sorted {
+                        $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending
+                    }
+                expanded.append(contentsOf: sortedFiles)
+            } else {
+                expanded.append(url)
+            }
+        }
+
+        return expanded
     }
 
     private static func cloneFile(from sourceURL: URL, to destinationURL: URL) -> Bool {

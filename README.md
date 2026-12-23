@@ -43,9 +43,9 @@
 
 If you like masking your macOS wallpapers with a pure-black menu bar strip and rounded corners that match macOS window curvature, static scripts break down as soon as you plug in an external display: the built-in display's notch height, resolution, and aspect ratio don't match an external monitor, leaving misaligned black bars across screens and Spaces.
 
-**Maskerade** solves this automatically from the menu bar. Pick a single source image (or drop it onto the popover), and Maskerade measures each connected screen's exact pixel geometry and menu bar height, renders per-display masked wallpapers, and keeps every connected display and virtual desktop (Space) in sync.
+**Maskerade** solves this automatically from the menu bar. Pick or drop one or more wallpapers (or an entire folder) for all displays or customize individual monitors, and Maskerade measures each connected screen's exact pixel geometry and menu bar height, renders per-display masked wallpapers, and keeps every connected display and virtual desktop (Space) in sync, including native macOS shuffling.
 
-Explore the interactive multi-display preview on the [Maskerade website](https://tsndr.github.io/Maskerade/).
+Explore Maskerade on the [Maskerade website](https://tsndr.github.io/Maskerade/).
 
 <p align="center">
   <img src="docs/assets/multi-display-showcase.png" width="820" height="363" alt="Per-display wallpaper masking on Built-in Retina Display and Studio Display">
@@ -55,6 +55,8 @@ Explore the interactive multi-display preview on the [Maskerade website](https:/
 
 ## Features
 
+- **Per-display wallpapers & overrides:** Share a default wallpaper or playlist across all screens, or click any connected display (or drop images directly onto it) to assign a custom wallpaper or shuffle playlist remembered by display UUID across disconnects.
+- **Native macOS wallpaper shuffling:** Add multiple images or drop a folder to shuffle wallpapers per screen at configurable intervals (every 5 min, 15 min, 30 min, hour, day, on wake, or on login) in random or sequential order, written natively into macOS's `Index.plist` with an automatic app-managed fallback if `Index.plist` is unavailable.
 - **Per-display geometry & menu bar detection:** Measures each screen's exact pixel dimensions, backing scale factor, notch safe area (`safeAreaInsets.top`), `visibleFrame`, and on-screen menu bar windows (`kCGMainMenuWindowLevelKey`).
 - **Apple continuous rounded corners:** Renders a pure-black menu bar strip and masks all four wallpaper corners using Apple's continuous corner Bezier curve (`16.3 pt`, scaled per display), preserving wide-gamut RGB color spaces (like Display P3) and EXIF orientation while safely mapping extended-range / HDR inputs to 8-bit Display P3.
 - **Every virtual desktop (Space) in sync:** Updates all connected displays across every Space in a single batched pass, and watches Space switches to catch newly created Spaces automatically.
@@ -128,9 +130,9 @@ open Maskerade.xcodeproj
 ## How It Works
 
 1. **Display inspection** (`DisplayInspector`) queries `NSScreen.screens` alongside Quartz `CGWindowListCopyWindowInfo` menu bar bounds and `CGDisplayCreateUUIDFromDisplayID` so even inactive external monitors report accurate menu bar heights.
-2. **Rendering** (`WallpaperRenderer`) decodes the source image via `ImageIO` with EXIF transforms, aspect-fills it below the menu bar strip into a `CoreGraphics` bitmap context, and fills all four corners with Apple's continuous corner curves at `0.95` quality.
-3. **Caching** (`SourceStore`) copies the selected source wallpaper and stores rendered outputs under `~/Library/Application Support/Maskerade/Rendered/` keyed by `<sha256>_<w>x<h>_s<scale>_b<bar>_r16.3.<ext>`, where `<sha256>` is a 16-character SHA-256 prefix of the source image. This busts macOS's wallpaper URL cache automatically whenever anything changes.
-4. **Hybrid multi-Space application** (`IndexPlistStore` + `WallpaperApplier`) backs up `~/Library/Application Support/com.apple.wallpaper/Store/Index.plist` once (`~/Library/Application Support/Maskerade/Backups/Index.plist.bak`, with compatibility for legacy `Index.plist.maskerade.bak`), atomically updates `Displays[uuid]` and every `Spaces[*].Displays[uuid]` for all connected displays (converting `"linked"` entries to `"individual"` while preserving `"Idle"` lock-screen settings and resolving symlinks when verifying sync state), clears the `WallpaperAgent` cache, and restarts `WallpaperAgent` once per batch. On Space switches, or if a future macOS update changes the plist schema, it automatically catches up or falls back via `NSWorkspace.setDesktopImageURL`.
+2. **Rendering** (`WallpaperRenderer`) decodes each source image via `ImageIO` with EXIF transforms, aspect-fills it below the menu bar strip into a `CoreGraphics` bitmap context, and fills all four corners with Apple's continuous corner curves at `0.95` quality.
+3. **Caching & library** (`SourceStore`, `WallpaperLibrary`) stores deduplicated source images, the shared default playlist, and per-display overrides under `~/Library/Application Support/Maskerade/`, and caches rendered outputs under `Rendered/` keyed by `<sha256>_<w>x<h>_s<scale>_b<bar>_r16.3.<ext>`. This busts macOS's wallpaper URL cache automatically whenever anything changes while keeping disconnected displays' overrides intact.
+4. **Hybrid multi-Space & native shuffle application** (`IndexPlistStore`, `WallpaperApplier`, `FallbackShuffleScheduler`) backs up `~/Library/Application Support/com.apple.wallpaper/Store/Index.plist` once (`~/Library/Application Support/Maskerade/Backups/Index.plist.bak`, with compatibility for legacy `Index.plist.maskerade.bak`), atomically updates `Displays[uuid]` and every `Spaces[*].Displays[uuid]` with per-display single images or native `Content.Shuffle` playlists (converting `"linked"` entries to `"individual"` while preserving `"Idle"` lock-screen settings and resolving symlinks when verifying sync state), clears the `WallpaperAgent` cache, and restarts `WallpaperAgent` once per batch. On Space switches, or if a future macOS update changes the plist schema, it automatically catches up or falls back via `NSWorkspace.setDesktopImageURL` with an app-managed shuffle scheduler.
 
 > [!NOTE]
 > Maskerade runs non-sandboxed so it can update macOS's multi-Space wallpaper store (`Index.plist`). Clearing `WallpaperAgent`'s cache may trigger a one-time macOS permission prompt; even if declined, unique cache-busted filenames keep updates working cleanly.
@@ -197,7 +199,7 @@ rm -f "$HOME/Library/Preferences/dev.tsndr.maskerade.plist"
 │   ├── System/                   # LoginItemManager (SMAppService)
 │   ├── UI/                       # MenuBarView, MenuBarWindowPositioner
 │   ├── Updates/                  # UpdateManifest, UpdateFetcher, UpdateVerifier, UpdateInstaller, UpdateManager
-│   └── Wallpaper/                # SourceStore, IndexPlistStore, WallpaperApplier
+│   └── Wallpaper/                # WallpaperLibrary, SourceStore, IndexPlistStore, WallpaperApplier, FallbackShuffleScheduler
 └── Tests/                        # Unit tests for rendering, geometry, plist & store
 ```
 

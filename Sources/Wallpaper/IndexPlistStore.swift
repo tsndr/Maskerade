@@ -65,18 +65,37 @@ struct IndexPlistStore: Sendable {
         }
     }
 
+    struct ExtractedDesktopState: Equatable, Sendable {
+        let imageURLStrings: [String]
+        let shuffleType: String?
+        let durationHigh: Int64?
+        let durationLow: UInt64?
+    }
+
     func isInSync(assignments: [String: URL]) throws -> Bool {
+        try isInSync(assignments: assignments.mapValues { .single($0) })
+    }
+
+    func isInSync(assignments: [String: DisplayWallpaperAssignment]) throws -> Bool {
         guard !assignments.isEmpty else { return true }
         let (root, _) = try loadRootDictionary()
         return try isInSync(root: root, assignments: assignments)
     }
 
     func apply(assignments: [String: URL], force: Bool = false) throws -> IndexPlistApplyOutcome {
-        guard !assignments.isEmpty else { return .alreadyInSync }
+        try apply(assignments: assignments.mapValues { .single($0) }, force: force)
+    }
+
+    func apply(
+        assignments: [String: DisplayWallpaperAssignment],
+        force: Bool = false
+    ) throws -> IndexPlistApplyOutcome {
+        let normalized = Self.normalizeAssignments(assignments)
+        guard !normalized.isEmpty else { return .alreadyInSync }
 
         let (root, rawData) = try loadRootDictionary()
 
-        if !force, try isInSync(root: root, assignments: assignments) {
+        if !force, try isInSync(root: root, assignments: normalized) {
             return .alreadyInSync
         }
 
@@ -90,9 +109,8 @@ struct IndexPlistStore: Sendable {
         createOneTimeBackupIfNeeded(rawData: rawData)
 
         let now = Date()
-        for (uuid, targetURL) in assignments {
-            let configData = try Self.makeImageConfigData(for: targetURL)
-            let desktopPayload = Self.makeDesktopDictionary(configData: configData, timestamp: now)
+        for (uuid, assignment) in normalized {
+            let desktopPayload = try Self.makeDesktopDictionary(for: assignment, timestamp: now)
             try Self.setDesktop(desktopPayload, forKey: uuid, in: displaysDict, template: systemDefault)
 
             for spaceValue in spacesDict.allValues {
@@ -105,11 +123,11 @@ struct IndexPlistStore: Sendable {
                     space["Displays"] = spaceDisplays
                 }
 
-                let perSpaceDesktop = Self.makeDesktopDictionary(configData: configData, timestamp: now)
+                let perSpaceDesktop = try Self.makeDesktopDictionary(for: assignment, timestamp: now)
                 try Self.setDesktop(perSpaceDesktop, forKey: uuid, in: spaceDisplays, template: systemDefault)
 
-                if spaceDisplays.count == 1, assignments.count == 1 {
-                    let defaultDesktop = Self.makeDesktopDictionary(configData: configData, timestamp: now)
+                if spaceDisplays.count == 1, normalized.count == 1 {
+                    let defaultDesktop = try Self.makeDesktopDictionary(for: assignment, timestamp: now)
                     try Self.setDesktop(defaultDesktop, forKey: "Default", in: space, template: systemDefault)
                 }
             }
@@ -177,30 +195,35 @@ struct IndexPlistStore: Sendable {
         }
     }
 
-    private func isInSync(root: NSDictionary, assignments: [String: URL]) throws -> Bool {
+    private func isInSync(
+        root: NSDictionary,
+        assignments: [String: DisplayWallpaperAssignment]
+    ) throws -> Bool {
+        let normalized = Self.normalizeAssignments(assignments)
+        guard !normalized.isEmpty else { return true }
+
         guard let displaysDict = root["Displays"] as? NSDictionary,
               let spacesDict = root["Spaces"] as? NSDictionary
         else {
             throw IndexPlistStoreError.invalidSchema("Missing top-level Displays or Spaces dictionary")
         }
 
-        for (uuid, targetURL) in assignments {
-            let targetAbsoluteString = targetURL.absoluteString
-            let targetStandardized = targetURL.standardizedFileURL
-            var resolvedTargetURL: URL?
+        for (uuid, targetAssignment) in normalized {
+            var resolvedTargetCache: [URL: URL] = [:]
 
-            let matchesTarget: (String?) -> Bool = { extractedURLString in
-                Self.urlsMatch(
-                    extractedURLString,
-                    targetAbsoluteString: targetAbsoluteString,
-                    targetStandardized: targetStandardized,
-                    targetURL: targetURL,
-                    resolvedTargetCache: &resolvedTargetURL
+            let matchesTarget: (NSDictionary) -> Bool = { entry in
+                guard let extracted = Self.extractDesktopState(from: entry) else {
+                    return false
+                }
+                return Self.desktopStateMatches(
+                    extracted,
+                    target: targetAssignment,
+                    resolvedTargetCache: &resolvedTargetCache
                 )
             }
 
             guard let displayEntry = displaysDict[uuid] as? NSDictionary,
-                  matchesTarget(Self.extractImageURLString(from: displayEntry))
+                  matchesTarget(displayEntry)
             else {
                 return false
             }
@@ -209,15 +232,15 @@ struct IndexPlistStore: Sendable {
                 guard let space = spaceValue as? NSDictionary else { continue }
                 guard let spaceDisplays = space["Displays"] as? NSDictionary,
                       let spaceDisplayEntry = spaceDisplays[uuid] as? NSDictionary,
-                      matchesTarget(Self.extractImageURLString(from: spaceDisplayEntry))
+                      matchesTarget(spaceDisplayEntry)
                 else {
                     return false
                 }
 
                 if spaceDisplays.count == 1,
-                   assignments.count == 1,
+                   normalized.count == 1,
                    let defaultEntry = space["Default"] as? NSDictionary,
-                   !matchesTarget(Self.extractImageURLString(from: defaultEntry))
+                   !matchesTarget(defaultEntry)
                 {
                     return false
                 }
@@ -348,6 +371,25 @@ struct IndexPlistStore: Sendable {
         return copy
     }
 
+    private static func normalizeAssignments(
+        _ assignments: [String: DisplayWallpaperAssignment]
+    ) -> [String: DisplayWallpaperAssignment] {
+        var result: [String: DisplayWallpaperAssignment] = [:]
+        for (uuid, assignment) in assignments {
+            switch assignment {
+            case let .single(url):
+                result[uuid] = .single(url)
+            case let .shuffle(urls, settings):
+                if urls.count > 1 {
+                    result[uuid] = .shuffle(urls: urls, settings: settings)
+                } else if let first = urls.first {
+                    result[uuid] = .single(first)
+                }
+            }
+        }
+        return result
+    }
+
     private static func makeImageConfigData(for targetURL: URL) throws -> Data {
         let configPayload: [String: Any] = [
             "type": "imageFile",
@@ -364,29 +406,74 @@ struct IndexPlistStore: Sendable {
     }
 
     private static func makeDesktopDictionary(
-        configData: Data,
+        for assignment: DisplayWallpaperAssignment,
         timestamp: Date
-    ) -> NSMutableDictionary {
-        let choice: NSMutableDictionary = [
-            "Configuration": configData,
-            "Files": NSMutableArray(),
-            "Provider": imageProviderID,
-        ]
+    ) throws -> NSMutableDictionary {
+        switch assignment {
+        case let .single(targetURL):
+            let configData = try makeImageConfigData(for: targetURL)
+            let choice: NSMutableDictionary = [
+                "Configuration": configData,
+                "Files": NSMutableArray(),
+                "Provider": imageProviderID,
+            ]
+            let content: NSMutableDictionary = [
+                "Choices": NSMutableArray(object: choice),
+                "EncodedOptionValues": "$null",
+                "Shuffle": "$null",
+            ]
+            return [
+                "LastSet": timestamp,
+                "LastUse": timestamp,
+                "Content": content,
+            ]
 
-        let content: NSMutableDictionary = [
-            "Choices": NSMutableArray(object: choice),
-            "EncodedOptionValues": "$null",
-            "Shuffle": "$null",
-        ]
+        case let .shuffle(urls, settings):
+            let orderedURLs = settings.order == .random ? urls.shuffled() : urls
+            let choices = NSMutableArray(capacity: orderedURLs.count)
+            for url in orderedURLs {
+                let configData = try makeImageConfigData(for: url)
+                let choice: NSMutableDictionary = [
+                    "Configuration": configData,
+                    "Files": NSMutableArray(),
+                    "Provider": imageProviderID,
+                ]
+                choices.add(choice)
+            }
 
-        return [
-            "LastSet": timestamp,
-            "LastUse": timestamp,
-            "Content": content,
-        ]
+            let shuffleDict = NSMutableDictionary()
+            shuffleDict["Type"] = settings.interval.nativeShuffleType
+            if let (high, low) = settings.interval.attosecondComponents {
+                shuffleDict["Duration"] = NSMutableArray(array: [
+                    NSNumber(value: high),
+                    NSNumber(value: low),
+                ])
+            }
+
+            let content: NSMutableDictionary = [
+                "Choices": choices,
+                "EncodedOptionValues": "$null",
+                "Shuffle": shuffleDict,
+            ]
+            return [
+                "LastSet": timestamp,
+                "LastUse": timestamp,
+                "Content": content,
+            ]
+        }
     }
 
     static func extractImageURLString(from entry: NSDictionary) -> String? {
+        guard let state = extractDesktopState(from: entry),
+              state.shuffleType == nil,
+              state.imageURLStrings.count == 1
+        else {
+            return nil
+        }
+        return state.imageURLStrings.first
+    }
+
+    static func extractDesktopState(from entry: NSDictionary) -> ExtractedDesktopState? {
         if let type = entry["Type"] as? String, type != "individual" {
             return nil
         }
@@ -394,53 +481,162 @@ struct IndexPlistStore: Sendable {
         guard let desktop = entry["Desktop"] as? NSDictionary,
               let content = desktop["Content"] as? NSDictionary,
               let choices = content["Choices"] as? [NSDictionary],
-              let firstChoice = choices.first,
-              let provider = firstChoice["Provider"] as? String,
-              provider == imageProviderID,
-              let configData = firstChoice["Configuration"] as? Data
+              !choices.isEmpty
         else {
             return nil
         }
 
-        var format = PropertyListSerialization.PropertyListFormat.binary
-        guard let config = try? PropertyListSerialization.propertyList(
-            from: configData,
-            options: [],
-            format: &format
-        ) as? [String: Any],
-            (config["type"] as? String) == "imageFile",
-            let urlDict = config["url"] as? [String: Any],
-            let relative = urlDict["relative"] as? String
-        else {
+        var urlStrings: [String] = []
+        urlStrings.reserveCapacity(choices.count)
+
+        for choice in choices {
+            guard let provider = choice["Provider"] as? String,
+                  provider == imageProviderID,
+                  let configData = choice["Configuration"] as? Data
+            else {
+                return nil
+            }
+
+            var format = PropertyListSerialization.PropertyListFormat.binary
+            guard let config = try? PropertyListSerialization.propertyList(
+                from: configData,
+                options: [],
+                format: &format
+            ) as? [String: Any],
+                (config["type"] as? String) == "imageFile",
+                let urlDict = config["url"] as? [String: Any],
+                let relative = urlDict["relative"] as? String
+            else {
+                return nil
+            }
+
+            urlStrings.append(relative)
+        }
+
+        var shuffleType: String?
+        var durationHigh: Int64?
+        var durationLow: UInt64?
+
+        if let shuffleDict = content["Shuffle"] as? NSDictionary {
+            guard let parsedType = shuffleDict["Type"] as? String else {
+                return nil
+            }
+            shuffleType = parsedType
+            if let durationArray = shuffleDict["Duration"] as? [NSNumber] {
+                guard durationArray.count == 2 else {
+                    return nil
+                }
+                durationHigh = durationArray[0].int64Value
+                durationLow = durationArray[1].uint64Value
+            }
+        } else if let shuffleMarker = content["Shuffle"] as? String {
+            guard shuffleMarker == "$null" else {
+                return nil
+            }
+        } else if content["Shuffle"] != nil {
             return nil
         }
 
-        return relative
+        return ExtractedDesktopState(
+            imageURLStrings: urlStrings,
+            shuffleType: shuffleType,
+            durationHigh: durationHigh,
+            durationLow: durationLow
+        )
+    }
+
+    private static func desktopStateMatches(
+        _ extracted: ExtractedDesktopState,
+        target: DisplayWallpaperAssignment,
+        resolvedTargetCache: inout [URL: URL]
+    ) -> Bool {
+        switch target {
+        case let .single(targetURL):
+            guard extracted.shuffleType == nil,
+                  extracted.durationHigh == nil,
+                  extracted.durationLow == nil,
+                  extracted.imageURLStrings.count == 1
+            else {
+                return false
+            }
+            return urlsMatch(
+                extracted.imageURLStrings[0],
+                targetURL: targetURL,
+                resolvedTargetCache: &resolvedTargetCache
+            )
+
+        case let .shuffle(targetURLs, settings):
+            guard extracted.shuffleType == settings.interval.nativeShuffleType,
+                  extracted.imageURLStrings.count == targetURLs.count
+            else {
+                return false
+            }
+
+            if let (expectedHigh, expectedLow) = settings.interval.attosecondComponents {
+                guard extracted.durationHigh == expectedHigh,
+                      extracted.durationLow == expectedLow
+                else {
+                    return false
+                }
+            } else {
+                guard extracted.durationHigh == nil, extracted.durationLow == nil else {
+                    return false
+                }
+            }
+
+            switch settings.order {
+            case .sequential:
+                for (extractedString, targetURL) in zip(extracted.imageURLStrings, targetURLs) {
+                    if !urlsMatch(
+                        extractedString,
+                        targetURL: targetURL,
+                        resolvedTargetCache: &resolvedTargetCache
+                    ) {
+                        return false
+                    }
+                }
+                return true
+
+            case .random:
+                var remainingTargets = targetURLs
+                for extractedString in extracted.imageURLStrings {
+                    guard let matchIndex = remainingTargets.firstIndex(where: { targetURL in
+                        urlsMatch(
+                            extractedString,
+                            targetURL: targetURL,
+                            resolvedTargetCache: &resolvedTargetCache
+                        )
+                    }) else {
+                        return false
+                    }
+                    remainingTargets.remove(at: matchIndex)
+                }
+                return remainingTargets.isEmpty
+            }
+        }
     }
 
     private static func urlsMatch(
         _ extractedURLString: String?,
-        targetAbsoluteString: String,
-        targetStandardized: URL,
         targetURL: URL,
-        resolvedTargetCache: inout URL?
+        resolvedTargetCache: inout [URL: URL]
     ) -> Bool {
         guard let extractedURLString else { return false }
-        if extractedURLString == targetAbsoluteString {
+        if extractedURLString == targetURL.absoluteString {
             return true
         }
         guard let extractedURL = URL(string: extractedURLString) else {
             return false
         }
-        if extractedURL.standardizedFileURL == targetStandardized {
+        if extractedURL.standardizedFileURL == targetURL.standardizedFileURL {
             return true
         }
         let resolvedTarget: URL
-        if let cached = resolvedTargetCache {
+        if let cached = resolvedTargetCache[targetURL] {
             resolvedTarget = cached
         } else {
             resolvedTarget = targetURL.resolvingSymlinksInPath().standardizedFileURL
-            resolvedTargetCache = resolvedTarget
+            resolvedTargetCache[targetURL] = resolvedTarget
         }
         return extractedURL.resolvingSymlinksInPath().standardizedFileURL == resolvedTarget
     }

@@ -7,6 +7,8 @@ struct MenuBarView: View {
     var updateManager: UpdateManager
     @Environment(\.dismiss) private var dismiss
     @State private var isDropTargeted = false
+    @State private var dropTargetedDisplayUUID: String?
+    @State private var hoveredAssetID: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -29,7 +31,7 @@ struct MenuBarView: View {
             footerSection
         }
         .padding(14)
-        .frame(width: 288)
+        .frame(width: 304)
         .background(MenuBarWindowCenteringView().frame(width: 0, height: 0).allowsHitTesting(false))
         .onAppear {
             coordinator.refreshPopoverState()
@@ -37,15 +39,144 @@ struct MenuBarView: View {
         }
     }
 
+    private var selectedDisplay: DisplayProfile? {
+        guard case let .display(uuid) = coordinator.selectedScope else { return nil }
+        return coordinator.displays.first { $0.uuid == uuid }
+    }
+
     private var previewPickerAccessibilityLabel: String {
-        if let fileName = coordinator.sourceWallpaper?.originalFileName {
+        let assets = coordinator.activeAssets
+        if assets.count > 1 {
+            return "Change wallpapers, currently \(assets.count) wallpapers"
+        }
+        if let fileName = assets.first?.originalFileName {
             return "Change wallpaper, currently \(fileName)"
         }
-        return "Choose wallpaper image"
+        return "Choose wallpaper images or folder"
     }
 
     private var sourceWallpaperSection: some View {
         VStack(alignment: .leading, spacing: 8) {
+            if let display = selectedDisplay {
+                HStack(spacing: 6) {
+                    Image(systemName: display.isBuiltIn ? "laptopcomputer" : "display")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                    Text(display.localizedName)
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    if coordinator.isSelectedDisplayOverridden {
+                        Button("Use Default") {
+                            coordinator.useDefaultForDisplay(display.uuid)
+                        }
+                        .buttonStyle(.link)
+                        .font(.caption)
+                        .disabled(coordinator.isSyncing)
+                    } else {
+                        Text("Using Default")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+
+            playlistPreviewArea
+
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(activeTitleText)
+                        .font(.callout.weight(.medium))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if coordinator.isSyncing {
+                        Text("Updating wallpapers…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                HStack(spacing: 6) {
+                    if !coordinator.activeAssets.isEmpty {
+                        Button {
+                            openWallpaperPicker(append: true)
+                        } label: {
+                            Image(systemName: "plus")
+                        }
+                        .controlSize(.small)
+                        .disabled(coordinator.isSyncing)
+                        .help("Add wallpapers to shuffle on this target.")
+                        .accessibilityLabel("Add wallpapers")
+                    }
+
+                    Button("Choose…") {
+                        openWallpaperPicker(append: false)
+                    }
+                    .controlSize(.small)
+
+                    if coordinator.selectedScope == .allDisplays, coordinator.canReset {
+                        Button("Reset") {
+                            coordinator.resetWallpapers()
+                        }
+                        .controlSize(.small)
+                        .disabled(coordinator.isSyncing)
+                        .help(
+                            coordinator.hasBackup
+                                ? "Restore original wallpapers and clear all selected images."
+                                : "Clear all selected wallpapers."
+                        )
+                    }
+                }
+                .fixedSize()
+            }
+
+            if coordinator.activeAssets.count > 1 {
+                shuffleControlsRow
+            }
+        }
+    }
+
+    private var activeTitleText: String {
+        let assets = coordinator.activeAssets
+        if assets.count > 1 {
+            return "\(assets.count) wallpapers"
+        }
+        return assets.first?.originalFileName ?? "No wallpaper selected"
+    }
+
+    @ViewBuilder
+    private var playlistPreviewArea: some View {
+        let assets = coordinator.activeAssets
+        if assets.count > 1 {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(assets, id: \.sha256Prefix) { asset in
+                        playlistThumbnailTile(for: asset)
+                    }
+                    addTileButton
+                }
+                .padding(6)
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 76)
+            .background(.quaternary.opacity(0.35))
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(
+                        isDropTargeted ? Color.accentColor : Color.primary.opacity(0.12),
+                        lineWidth: isDropTargeted ? 2 : 1
+                    )
+            )
+            .dropDestination(for: URL.self) { items, _ in
+                handleDrop(urls: items, scope: coordinator.selectedScope, appendIfMultiple: true)
+            } isTargeted: { targeted in
+                isDropTargeted = targeted
+            }
+        } else {
             ZStack {
                 if let previewImage = coordinator.previewImage {
                     Image(nsImage: previewImage)
@@ -60,7 +191,7 @@ struct MenuBarView: View {
                             .font(.title2)
                             .foregroundStyle(.secondary)
                             .accessibilityHidden(true)
-                        Text("Drop an image or choose a file")
+                        Text("Drop images or a folder, or choose files")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -79,67 +210,157 @@ struct MenuBarView: View {
             )
             .contentShape(Rectangle())
             .onTapGesture {
-                openWallpaperPicker()
+                openWallpaperPicker(append: false)
             }
             .accessibilityAddTraits(.isButton)
             .accessibilityLabel(previewPickerAccessibilityLabel)
             .dropDestination(for: URL.self) { items, _ in
-                handleDrop(urls: items)
+                handleDrop(urls: items, scope: coordinator.selectedScope, appendIfMultiple: false)
             } isTargeted: { targeted in
                 isDropTargeted = targeted
-            }
-
-            HStack(spacing: 8) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(coordinator.sourceWallpaper?.originalFileName ?? "No wallpaper selected")
-                        .font(.callout.weight(.medium))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    if coordinator.isSyncing {
-                        Text("Updating wallpapers…")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                Spacer(minLength: 4)
-
-                HStack(spacing: 6) {
-                    if coordinator.canReset {
-                        Button("Reset") {
-                            coordinator.resetWallpapers()
-                        }
-                        .controlSize(.small)
-                        .disabled(coordinator.isSyncing)
-                        .help(
-                            coordinator.hasBackup
-                                ? "Restore original wallpapers and clear the selected image."
-                                : "Clear the selected wallpaper."
-                        )
-                    }
-
-                    Button("Choose…") {
-                        openWallpaperPicker()
-                    }
-                    .controlSize(.small)
-                }
-                .fixedSize()
             }
         }
     }
 
+    private func playlistThumbnailTile(for asset: SourceWallpaper) -> some View {
+        let id = asset.sha256Prefix
+        let isHovered = hoveredAssetID == id
+
+        return ZStack(alignment: .topTrailing) {
+            Group {
+                if let image = coordinator.thumbnail(for: asset) {
+                    Image(nsImage: image)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                } else {
+                    Rectangle()
+                        .fill(.quaternary)
+                        .overlay {
+                            Image(systemName: "photo")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                }
+            }
+            .frame(width: 80, height: 60)
+            .clipped()
+            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5)
+            )
+
+            Button {
+                coordinator.removeAsset(id, from: coordinator.selectedScope)
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.caption)
+                    .symbolRenderingMode(.palette)
+                    .foregroundStyle(.white, .black.opacity(0.65))
+            }
+            .buttonStyle(.plain)
+            .padding(3)
+            .opacity(isHovered ? 1 : 0.7)
+            .help("Remove \(asset.originalFileName)")
+            .accessibilityLabel("Remove \(asset.originalFileName)")
+        }
+        .onHover { hovering in
+            hoveredAssetID = hovering ? id : (hoveredAssetID == id ? nil : hoveredAssetID)
+        }
+        .help(asset.originalFileName)
+    }
+
+    private var addTileButton: some View {
+        Button {
+            openWallpaperPicker(append: true)
+        } label: {
+            VStack(spacing: 3) {
+                Image(systemName: "plus")
+                    .font(.callout.weight(.medium))
+                Text("Add")
+                    .font(.caption2)
+            }
+            .foregroundStyle(.secondary)
+            .frame(width: 56, height: 60)
+            .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.12), style: StrokeStyle(lineWidth: 1, dash: [3]))
+            )
+        }
+        .buttonStyle(.plain)
+        .disabled(coordinator.isSyncing)
+        .help("Add more wallpapers to shuffle.")
+    }
+
+    private var shuffleControlsRow: some View {
+        HStack(spacing: 8) {
+            Label("Shuffle", systemImage: "shuffle")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            Spacer(minLength: 4)
+
+            Picker(
+                "Interval",
+                selection: Binding(
+                    get: { coordinator.activePlaylist.shuffle.interval },
+                    set: { coordinator.updateShuffleInterval($0, for: coordinator.selectedScope) }
+                )
+            ) {
+                ForEach(ShuffleInterval.allCases, id: \.self) { interval in
+                    Text(interval.shortLabel).tag(interval)
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.menu)
+            .controlSize(.small)
+            .fixedSize()
+            .disabled(coordinator.isSyncing)
+
+            Picker(
+                "Order",
+                selection: Binding(
+                    get: { coordinator.activePlaylist.shuffle.order },
+                    set: { coordinator.updateShuffleOrder($0, for: coordinator.selectedScope) }
+                )
+            ) {
+                ForEach(ShuffleOrder.allCases, id: \.self) { order in
+                    Text(order.displayName).tag(order)
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.menu)
+            .controlSize(.small)
+            .fixedSize()
+            .disabled(coordinator.isSyncing)
+        }
+        .padding(.top, 2)
+    }
+
     private var displaysSection: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Connected Displays")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
+            HStack {
+                Text("Connected Displays")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if coordinator.displays.count > 1 {
+                    Text("Click to customize")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+            }
 
             if coordinator.displays.isEmpty {
                 Text("No displays detected")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
-                VStack(spacing: 6) {
+                VStack(spacing: 4) {
+                    if coordinator.displays.count > 1 {
+                        allDisplaysRow
+                    }
                     ForEach(coordinator.displays) { display in
                         displayRow(display)
                     }
@@ -148,27 +369,119 @@ struct MenuBarView: View {
         }
     }
 
-    private func displayRow(_ display: DisplayProfile) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: display.isBuiltIn ? "laptopcomputer" : "display")
-                .font(.body)
-                .foregroundStyle(.secondary)
-                .frame(width: 18)
-                .accessibilityHidden(true)
+    private var allDisplaysRow: some View {
+        let isSelected = coordinator.selectedScope == .allDisplays
+        let defaultCount = coordinator.library.defaultPlaylist.assetIDs.count
 
-            VStack(alignment: .leading, spacing: 1) {
-                Text(display.localizedName)
-                    .font(.callout)
-                    .lineLimit(1)
-                Text(display.geometrySummary)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
+        return Button {
+            coordinator.selectScope(.allDisplays)
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "rectangle.on.rectangle")
+                    .font(.body)
+                    .foregroundStyle(isSelected ? Color.accentColor : .secondary)
+                    .frame(width: 18)
+                    .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("All Displays")
+                        .font(.callout.weight(isSelected ? .medium : .regular))
+                        .lineLimit(1)
+                    Text(defaultCount == 0 ? "Shared default" : "Shared default · \(defaultCount) \(defaultCount == 1 ? "image" : "images")")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer(minLength: 4)
             }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(isSelected ? Color.accentColor.opacity(0.14) : Color.clear)
+            )
+        }
+        .buttonStyle(.plain)
+    }
 
-            Spacer(minLength: 4)
+    private func displayRow(_ display: DisplayProfile) -> some View {
+        let isSelected = coordinator.selectedScope == .display(uuid: display.uuid)
+        let isDropTargetedRow = dropTargetedDisplayUUID == display.uuid
+        let isOverridden = coordinator.hasOverride(for: display.uuid)
+        let imageCount = coordinator.effectiveAssetCount(for: display.uuid)
 
-            displayStatusIndicator(for: display)
+        return Button {
+            if coordinator.displays.count > 1 || isOverridden {
+                coordinator.selectScope(isSelected ? .allDisplays : .display(uuid: display.uuid))
+            }
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: display.isBuiltIn ? "laptopcomputer" : "display")
+                    .font(.body)
+                    .foregroundStyle(isSelected ? Color.accentColor : .secondary)
+                    .frame(width: 18)
+                    .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 5) {
+                        Text(display.localizedName)
+                            .font(.callout.weight(isSelected ? .medium : .regular))
+                            .lineLimit(1)
+
+                        if isOverridden {
+                            Text(imageCount > 1 ? "Custom · \(imageCount)" : "Custom")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(Color.accentColor)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Color.accentColor.opacity(0.12), in: Capsule())
+                        } else if imageCount > 1 {
+                            Image(systemName: "shuffle")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Text(display.geometrySummary)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
+
+                Spacer(minLength: 4)
+
+                displayStatusIndicator(for: display)
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(
+                        isDropTargetedRow
+                            ? Color.accentColor.opacity(0.22)
+                            : (isSelected ? Color.accentColor.opacity(0.14) : Color.clear)
+                    )
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(
+                        isDropTargetedRow ? Color.accentColor : Color.clear,
+                        lineWidth: 1.5
+                    )
+            )
+        }
+        .buttonStyle(.plain)
+        .dropDestination(for: URL.self) { items, _ in
+            coordinator.selectScope(.display(uuid: display.uuid))
+            return handleDrop(
+                urls: items,
+                scope: .display(uuid: display.uuid),
+                appendIfMultiple: false
+            )
+        } isTargeted: { targeted in
+            dropTargetedDisplayUUID = targeted ? display.uuid : (dropTargetedDisplayUUID == display.uuid ? nil : dropTargetedDisplayUUID)
         }
     }
 
@@ -185,7 +498,7 @@ struct MenuBarView: View {
             if wasUpscaled {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .foregroundStyle(.yellow)
-                    .help("Source image was smaller than this display and was upscaled.")
+                    .help("At least one source image was smaller than this display and was upscaled.")
                     .accessibilityLabel("Wallpaper applied, upscaled from smaller source image")
             } else {
                 Image(systemName: "checkmark.circle.fill")
@@ -370,7 +683,7 @@ struct MenuBarView: View {
                 }
                 .controlSize(.small)
                 .keyboardShortcut("r", modifiers: .command)
-                .disabled(coordinator.sourceWallpaper == nil || coordinator.isSyncing)
+                .disabled(!coordinator.hasAnyWallpaper || coordinator.isSyncing)
 
                 Spacer()
 
@@ -384,26 +697,31 @@ struct MenuBarView: View {
         }
     }
 
-    private func openWallpaperPicker() {
-        coordinator.chooseSourceWallpaper {
+    private func openWallpaperPicker(append: Bool) {
+        coordinator.chooseWallpapers(append: append, for: coordinator.selectedScope) {
             dismiss()
         }
     }
 
-    private func handleDrop(urls: [URL]) -> Bool {
-        guard let fileURL = urls.first(where: { url in
-            guard url.isFileURL,
-                  let type = UTType(filenameExtension: url.pathExtension)
-            else {
+    private func handleDrop(urls: [URL], scope: WallpaperScope, appendIfMultiple: Bool) -> Bool {
+        let validURLs = urls.filter { url in
+            guard url.isFileURL else { return false }
+            let values = try? url.resourceValues(forKeys: [.isDirectoryKey])
+            if values?.isDirectory == true {
+                return true
+            }
+            guard let type = UTType(filenameExtension: url.pathExtension) else {
                 return false
             }
             return type.conforms(to: .image)
-        }) else {
-            coordinator.reportDropError("Unsupported file. Drop a PNG, JPEG, HEIC, or other supported image.")
+        }
+
+        guard !validURLs.isEmpty else {
+            coordinator.reportDropError("Unsupported file. Drop PNG, JPEG, HEIC images, or a folder of images.")
             return false
         }
 
-        coordinator.selectSource(url: fileURL)
+        coordinator.importWallpapers(from: validURLs, append: appendIfMultiple, for: scope)
         return true
     }
 }

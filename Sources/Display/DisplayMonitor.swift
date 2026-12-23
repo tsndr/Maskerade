@@ -70,10 +70,12 @@ final class DisplayMonitor {
     private let isScreenLocked: @MainActor () -> Bool
     private let onDisplaysChanged: @MainActor () async -> Void
     private let onActiveSpaceChanged: @MainActor () async -> Void
+    private let onWake: (@MainActor () async -> Void)?
 
     private let cleanup = MonitorCleanupState()
     private var pendingDisplaysChangedAfterUnlock: Bool = false
     private var pendingSpaceChangedAfterUnlock: Bool = false
+    private var pendingWakeAfterUnlock: Bool = false
 
     init(
         displayDebounce: Duration = .milliseconds(750),
@@ -83,7 +85,8 @@ final class DisplayMonitor {
         distributedCenter: NotificationCenter = DistributedNotificationCenter.default(),
         isScreenLocked: @escaping @MainActor () -> Bool = DisplayMonitor.isCurrentSessionScreenLocked,
         onDisplaysChanged: @escaping @MainActor () async -> Void,
-        onActiveSpaceChanged: @escaping @MainActor () async -> Void
+        onActiveSpaceChanged: @escaping @MainActor () async -> Void,
+        onWake: (@MainActor () async -> Void)? = nil
     ) {
         self.displayDebounce = displayDebounce
         self.spaceDebounce = spaceDebounce
@@ -93,6 +96,7 @@ final class DisplayMonitor {
         self.isScreenLocked = isScreenLocked
         self.onDisplaysChanged = onDisplaysChanged
         self.onActiveSpaceChanged = onActiveSpaceChanged
+        self.onWake = onWake
     }
 
     deinit {
@@ -121,6 +125,8 @@ final class DisplayMonitor {
             NSWorkspace.sessionDidBecomeActiveNotification,
         ]
         for name in workspaceDisplayNotifications {
+            let isWakeNotification = name == NSWorkspace.screensDidWakeNotification
+                || name == NSWorkspace.didWakeNotification
             cleanup.append(
                 center: workspaceCenter,
                 token: workspaceCenter.addObserver(
@@ -129,6 +135,9 @@ final class DisplayMonitor {
                     queue: .main
                 ) { [weak self] _ in
                     Task { @MainActor [weak self] in
+                        if isWakeNotification {
+                            self?.pendingWakeAfterUnlock = true
+                        }
                         self?.scheduleDisplaysChanged()
                     }
                 }
@@ -165,6 +174,7 @@ final class DisplayMonitor {
     func stop() {
         pendingDisplaysChangedAfterUnlock = false
         pendingSpaceChangedAfterUnlock = false
+        pendingWakeAfterUnlock = false
         cleanup.cancelAndRemoveAll()
     }
 
@@ -199,7 +209,12 @@ final class DisplayMonitor {
             }
             self.pendingDisplaysChangedAfterUnlock = false
             self.pendingSpaceChangedAfterUnlock = false
+            let shouldNotifyWake = self.pendingWakeAfterUnlock
+            self.pendingWakeAfterUnlock = false
             await self.onDisplaysChanged()
+            if shouldNotifyWake {
+                await self.onWake?()
+            }
         }
         cleanup.setDisplayTask(task)
     }

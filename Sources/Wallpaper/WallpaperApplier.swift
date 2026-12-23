@@ -10,19 +10,38 @@ enum WallpaperApplyMode: Equatable, Sendable {
 
 protocol WallpaperApplying: Sendable {
     var hasBackup: Bool { get }
-    func applyAllSpaces(assignments: [String: URL], force: Bool) async -> WallpaperApplyMode
-    @MainActor func catchUpActiveSpace(assignments: [String: URL], force: Bool)
+    func applyAllSpaces(assignments: [String: DisplayWallpaperAssignment], force: Bool) async -> WallpaperApplyMode
+    @MainActor func catchUpActiveSpace(assignments: [String: DisplayWallpaperAssignment], force: Bool) -> Set<String>
+    @MainActor func applyActiveSpace(assignments: [String: URL], force: Bool) -> Set<String>
     func restoreBackup() async throws
 }
 
 extension WallpaperApplying {
-    func applyAllSpaces(assignments: [String: URL]) async -> WallpaperApplyMode {
+    func applyAllSpaces(assignments: [String: DisplayWallpaperAssignment]) async -> WallpaperApplyMode {
         await applyAllSpaces(assignments: assignments, force: false)
     }
 
+    func applyAllSpaces(assignments: [String: URL], force: Bool = false) async -> WallpaperApplyMode {
+        await applyAllSpaces(assignments: assignments.mapValues { .single($0) }, force: force)
+    }
+
     @MainActor
-    func catchUpActiveSpace(assignments: [String: URL]) {
+    @discardableResult
+    func catchUpActiveSpace(
+        assignments: [String: DisplayWallpaperAssignment]
+    ) -> Set<String> {
         catchUpActiveSpace(assignments: assignments, force: false)
+    }
+
+    @MainActor
+    func catchUpActiveSpace(assignments: [String: URL], force: Bool = false) {
+        _ = catchUpActiveSpace(assignments: assignments.mapValues { .single($0) }, force: force)
+    }
+
+    @MainActor
+    @discardableResult
+    func applyActiveSpace(assignments: [String: URL]) -> Set<String> {
+        applyActiveSpace(assignments: assignments, force: false)
     }
 }
 
@@ -90,7 +109,10 @@ struct WallpaperApplier: WallpaperApplying, Sendable {
         self.clearCache = clearCache
     }
 
-    func applyAllSpaces(assignments: [String: URL], force: Bool) async -> WallpaperApplyMode {
+    func applyAllSpaces(
+        assignments: [String: DisplayWallpaperAssignment],
+        force: Bool
+    ) async -> WallpaperApplyMode {
         guard !assignments.isEmpty else { return .alreadyInSync }
 
         let store = indexPlistStore
@@ -117,10 +139,11 @@ struct WallpaperApplier: WallpaperApplying, Sendable {
         case .success(.updated):
             return .indexPlistUpdated
         case .success(.alreadyInSync):
-            await catchUpActiveSpace(assignments: assignments, force: force)
+            _ = await catchUpActiveSpace(assignments: assignments, force: force)
             return .alreadyInSync
         case let .failure(error):
-            let failedDisplayUUIDs = await applyViaWorkspace(assignments: assignments, force: force)
+            let primaryURLs = assignments.compactMapValues(\.primaryURL)
+            let failedDisplayUUIDs = await applyActiveSpace(assignments: primaryURLs, force: force)
             return .workspaceFallback(
                 reason: error.localizedDescription,
                 failedDisplayUUIDs: failedDisplayUUIDs
@@ -129,41 +152,61 @@ struct WallpaperApplier: WallpaperApplying, Sendable {
     }
 
     @MainActor
-    func catchUpActiveSpace(assignments: [String: URL], force: Bool) {
+    @discardableResult
+    func catchUpActiveSpace(
+        assignments: [String: DisplayWallpaperAssignment],
+        force: Bool
+    ) -> Set<String> {
         let inspector: any DisplayInspecting = displayInspector ?? DisplayInspector()
         let matchedScreens = inspector.screens(for: Set(assignments.keys))
+        var displaysNeedingIndexSync: Set<String> = []
 
-        for (uuid, targetURL) in assignments {
+        for (uuid, assignment) in assignments {
             guard let screen = matchedScreens[uuid] else { continue }
-            let alreadyMatches = Self.fileURLsMatch(currentDesktopImageURL(for: screen), targetURL)
-            if force || !alreadyMatches {
-                try? applyToScreen(
-                    targetURL,
-                    screen: screen,
-                    forceReload: force,
-                    currentURLMatchesTarget: alreadyMatches
-                )
+            let currentURL = currentDesktopImageURL(for: screen)
+
+            switch assignment {
+            case let .single(targetURL):
+                let alreadyMatches = Self.fileURLsMatch(currentURL, targetURL)
+                if force || !alreadyMatches {
+                    try? applyToScreen(
+                        targetURL,
+                        screen: screen,
+                        forceReload: force,
+                        currentURLMatchesTarget: alreadyMatches
+                    )
+                }
+
+            case let .shuffle(urls, _):
+                guard let fallbackTarget = urls.first else { continue }
+                let matchesAnyInSet = urls.contains { Self.fileURLsMatch(currentURL, $0) }
+                if !matchesAnyInSet {
+                    // Newly created Space inherited an unmasked wallpaper: mask immediately and
+                    // ask the coordinator to sync the new Space entry into Index.plist.
+                    displaysNeedingIndexSync.insert(uuid)
+                    try? applyToScreen(
+                        fallbackTarget,
+                        screen: screen,
+                        forceReload: force,
+                        currentURLMatchesTarget: false
+                    )
+                } else if force, let currentURL {
+                    try? applyToScreen(
+                        currentURL,
+                        screen: screen,
+                        forceReload: true,
+                        currentURLMatchesTarget: true
+                    )
+                }
             }
         }
-    }
 
-    func restoreBackup() async throws {
-        let store = indexPlistStore
-        let cacheDir = wallpaperCacheDirectory
-        let clearCacheFn = clearCache ?? Self.clearWallpaperAgentCache
-        let restartAgentFn = restartAgent ?? Self.restartWallpaperAgent
-
-        try await serializer.run {
-            try await Task.detached(priority: .userInitiated) {
-                try store.restoreBackup()
-                clearCacheFn(cacheDir)
-                await restartAgentFn()
-            }.value
-        }
+        return displaysNeedingIndexSync
     }
 
     @MainActor
-    private func applyViaWorkspace(assignments: [String: URL], force: Bool) -> Set<String> {
+    @discardableResult
+    func applyActiveSpace(assignments: [String: URL], force: Bool) -> Set<String> {
         let inspector: any DisplayInspecting = displayInspector ?? DisplayInspector()
         let matchedScreens = inspector.screens(for: Set(assignments.keys))
         var failedDisplayUUIDs: Set<String> = []
@@ -181,6 +224,21 @@ struct WallpaperApplier: WallpaperApplying, Sendable {
         }
 
         return failedDisplayUUIDs
+    }
+
+    func restoreBackup() async throws {
+        let store = indexPlistStore
+        let cacheDir = wallpaperCacheDirectory
+        let clearCacheFn = clearCache ?? Self.clearWallpaperAgentCache
+        let restartAgentFn = restartAgent ?? Self.restartWallpaperAgent
+
+        try await serializer.run {
+            try await Task.detached(priority: .userInitiated) {
+                try store.restoreBackup()
+                clearCacheFn(cacheDir)
+                await restartAgentFn()
+            }.value
+        }
     }
 
     @MainActor

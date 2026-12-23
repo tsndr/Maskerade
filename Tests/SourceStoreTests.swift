@@ -288,6 +288,86 @@ final class SourceStoreTests: XCTestCase {
         XCTAssertEqual(store.loadCurrentSource()?.originalFileName, "photo-copy.png")
     }
 
+    func testLoadLibraryMigratesLegacyV1SourceAndSavesV2WithOverridesAndPruning() throws {
+        let storeDir = tempDir.appendingPathComponent("Store", isDirectory: true)
+        let store = SourceStore(baseDirectory: storeDir)
+
+        let v1Image = tempDir.appendingPathComponent("legacy.png")
+        try writeTinyPNG(to: v1Image, r: 10, g: 100, b: 200)
+        let savedV1 = try store.saveSource(from: v1Image)
+
+        // Loading via v2 API migrates the single v1 source into defaultPlaylist.
+        let migrated = store.loadLibrary()
+        XCTAssertEqual(migrated.schemaVersion, WallpaperLibrary.currentSchemaVersion)
+        XCTAssertEqual(migrated.defaultPlaylist.assetIDs, [savedV1.sha256Prefix])
+        XCTAssertEqual(migrated.assets[savedV1.sha256Prefix], savedV1)
+        XCTAssertTrue(migrated.displayOverrides.isEmpty)
+
+        // Import a folder containing 2 valid images, 1 hidden file, and 1 corrupt file.
+        let folderURL = tempDir.appendingPathComponent("Folder", isDirectory: true)
+        try FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: true)
+        let imgA = folderURL.appendingPathComponent("01_alpha.png")
+        let imgB = folderURL.appendingPathComponent("02_beta.png")
+        let hidden = folderURL.appendingPathComponent(".hidden.png")
+        let badFile = folderURL.appendingPathComponent("notes.txt")
+        try writeTinyPNG(to: imgA, r: 200, g: 10, b: 10)
+        try writeTinyPNG(to: imgB, r: 10, g: 200, b: 10)
+        try writeTinyPNG(to: hidden, r: 50, g: 50, b: 50)
+        try Data("not an image".utf8).write(to: badFile)
+
+        let importResult = store.importAssets(from: [folderURL])
+        XCTAssertEqual(importResult.imported.map(\.originalFileName), ["01_alpha.png", "02_beta.png"])
+        XCTAssertEqual(importResult.skippedCount, 1)
+        XCTAssertNotNil(importResult.firstErrorDescription)
+
+        // Save v2 library with shared default and a display override.
+        var library = migrated
+        library.registerAssets(importResult.imported)
+        let overridePlaylist = WallpaperPlaylist(
+            assetIDs: importResult.imported.map(\.sha256Prefix),
+            shuffle: ShuffleSettings(interval: .every15Minutes, order: .sequential)
+        )
+        library.setPlaylist(overridePlaylist, for: .display(uuid: "DISP-EXT"))
+        try store.saveLibrary(library)
+
+        let reloaded = store.loadLibrary()
+        XCTAssertEqual(reloaded.defaultPlaylist.assetIDs, [savedV1.sha256Prefix])
+        XCTAssertEqual(reloaded.displayOverrides["DISP-EXT"], overridePlaylist)
+        XCTAssertEqual(reloaded.effectiveAssets(for: "DISP-BUILTIN").map(\.sha256Prefix), [savedV1.sha256Prefix])
+        XCTAssertEqual(reloaded.effectiveAssets(for: "DISP-EXT").map(\.sha256Prefix), importResult.imported.map(\.sha256Prefix))
+
+        // Multi-hash pruning preserves renders for both default and disconnected display overrides.
+        let display = DisplayProfile(
+            displayID: 1,
+            uuid: "U1",
+            localizedName: "Main",
+            pixelWidth: 1920,
+            pixelHeight: 1080,
+            backingScaleFactor: 2.0,
+            menuBarHeightPx: 48
+        )
+        let defaultRender = store.renderedURL(for: savedV1, display: display)
+        let overrideRender = store.renderedURL(for: importResult.imported[0], display: display)
+        let staleRender = store.renderedDirectory.appendingPathComponent("deadbeef_1920x1080_s2_b48_r16.3.png")
+        for url in [defaultRender, overrideRender, staleRender] {
+            try Data("render".utf8).write(to: url)
+        }
+
+        store.pruneRenderedCache(keepingHashPrefixes: reloaded.allReferencedAssetIDs)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: defaultRender.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: overrideRender.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staleRender.path))
+
+        // Removing the override prunes unreferenced source files from Source/.
+        var afterRemoval = reloaded
+        afterRemoval.removeOverride(for: "DISP-EXT")
+        try store.saveLibrary(afterRemoval)
+        XCTAssertFalse(afterRemoval.hasOverride(for: "DISP-EXT"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: savedV1.storedURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: importResult.imported[0].storedURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: importResult.imported[1].storedURL.path))
+    }
+
     private func writeTinyPNG(to url: URL, r: UInt8 = 128, g: UInt8 = 128, b: UInt8 = 128) throws {
         let space = CGColorSpace(name: CGColorSpace.sRGB)!
         let ctx = try XCTUnwrap(
