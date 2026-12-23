@@ -3,11 +3,11 @@ name: Release
 on:
   push:
     tags:
-      - 'v*.*.*'
+      - 'v[0-9]*.[0-9]*.[0-9]*'
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version (e.g. 1.0.0; defaults to MARKETING_VERSION in project.yml)'
+        description: 'Release version (e.g. 1.0.0; defaults to 0.0.0 for dry runs, required when dry_run is false)'
         required: false
         type: string
       dry_run:
@@ -25,6 +25,7 @@ concurrency:
 
 jobs:
   release:
+    timeout-minutes: 45
     runs-on: [self-hosted, macOS, ARM64]
     permissions:
       contents: write
@@ -35,12 +36,13 @@ jobs:
       published: ${{ steps.publish.outputs.published || 'false' }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
 
       - name: Resolve release metadata
         id: meta
         env:
           EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
           REF_NAME: ${{ github.ref_name }}
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
@@ -51,22 +53,39 @@ jobs:
           if [[ "$EVENT_NAME" == "push" ]]; then
             VERSION="${REF_NAME#v}"
             IS_DRY_RUN="false"
-          else
-            if [[ -n "$INPUT_VERSION" ]]; then
-              VERSION="${INPUT_VERSION#v}"
-            else
-              VERSION="$(awk -F: '/^[[:space:]]*MARKETING_VERSION:/ { print $2; exit }' project.yml | tr -d '[:space:]"' | tr -d "'")"
+            if [[ "$REF_NAME" != "v${VERSION}" ]]; then
+              echo "::error::Release tag must start with 'v' followed by X.Y.Z (got '${REF_NAME}')"
+              exit 1
             fi
-
+          else
             if [[ "$INPUT_DRY_RUN" == "false" ]]; then
               IS_DRY_RUN="false"
             else
               IS_DRY_RUN="true"
             fi
+
+            if [[ -n "$INPUT_VERSION" ]]; then
+              VERSION="${INPUT_VERSION#v}"
+            elif [[ "$IS_DRY_RUN" == "true" ]]; then
+              VERSION="0.0.0"
+            else
+              echo "::error::Non-dry-run workflow_dispatch releases require an explicit version input (e.g. 1.0.0)"
+              exit 1
+            fi
+
+            if [[ "$IS_DRY_RUN" == "false" && "$REF" != "refs/heads/main" ]]; then
+              echo "::error::Non-dry-run workflow_dispatch releases must run from refs/heads/main (got '${REF}')"
+              exit 1
+            fi
           fi
 
           if ! (LC_ALL=C; [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]); then
             echo "::error::Invalid semver version: '${VERSION}' (expected X.Y.Z)"
+            exit 1
+          fi
+
+          if [[ "$IS_DRY_RUN" == "false" && "$VERSION" == "0.0.0" ]]; then
+            echo "::error::Refusing to publish placeholder version '0.0.0'"
             exit 1
           fi
 
@@ -146,6 +165,7 @@ jobs:
             echo "APPLE_CERTIFICATE_BASE64 is unset during dry run; falling back to ad-hoc signing without notarization."
             echo "adhoc_fallback=true" >> "$GITHUB_OUTPUT"
             echo "api_key_path=" >> "$GITHUB_OUTPUT"
+            echo "keychain_path=" >> "$GITHUB_OUTPUT"
             exit 0
           else
             if [[ -z "$APPLE_CERTIFICATE_PASSWORD" || -z "$DEVELOPER_ID_APPLICATION" ]]; then
@@ -155,9 +175,16 @@ jobs:
           fi
 
           KEYCHAIN_PATH="${RUNNER_TEMP}/build.keychain-db"
+          SAVED_KEYCHAINS_FILE="${RUNNER_TEMP}/saved-keychains.txt"
           KEYCHAIN_PASSWORD="$(openssl rand -base64 32)"
           CERT_PATH="${RUNNER_TEMP}/developer-id.p12"
           trap 'rm -f "$CERT_PATH"' EXIT
+
+          : > "$SAVED_KEYCHAINS_FILE"
+          while IFS= read -r line; do
+            kc="$(printf '%s' "$line" | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//')"
+            [[ -n "$kc" && "$kc" != "$KEYCHAIN_PATH" ]] && printf '%s\n' "$kc" >> "$SAVED_KEYCHAINS_FILE"
+          done < <(security list-keychains -d user)
 
           printf '%s' "$APPLE_CERTIFICATE_BASE64" | base64 --decode > "$CERT_PATH"
           chmod 600 "$CERT_PATH"
@@ -165,22 +192,17 @@ jobs:
           security delete-keychain "$KEYCHAIN_PATH" 2>/dev/null || true
           rm -f "$KEYCHAIN_PATH"
           security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 1800 "$KEYCHAIN_PATH"
           security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
           security import "$CERT_PATH" \
             -P "$APPLE_CERTIFICATE_PASSWORD" \
-            -A \
+            -T /usr/bin/codesign \
+            -T /usr/bin/security \
             -t cert \
             -f pkcs12 \
             -k "$KEYCHAIN_PATH"
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-
-          EXISTING_KEYCHAINS=()
-          while IFS= read -r line; do
-            kc="$(printf '%s' "$line" | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//')"
-            [[ -n "$kc" && "$kc" != "$KEYCHAIN_PATH" ]] && EXISTING_KEYCHAINS+=("$kc")
-          done < <(security list-keychains -d user)
-          security list-keychains -d user -s "$KEYCHAIN_PATH" ${EXISTING_KEYCHAINS[@]+"${EXISTING_KEYCHAINS[@]}"}
+          security list-keychains -d user -s "$KEYCHAIN_PATH"
 
           API_KEY_PATH=""
           if [[ -n "$APP_STORE_CONNECT_API_KEY_BASE64" ]]; then
@@ -191,6 +213,7 @@ jobs:
 
           echo "adhoc_fallback=false" >> "$GITHUB_OUTPUT"
           echo "api_key_path=${API_KEY_PATH}" >> "$GITHUB_OUTPUT"
+          echo "keychain_path=${KEYCHAIN_PATH}" >> "$GITHUB_OUTPUT"
 
       - name: Build, sign, notarize, and package DMG
         id: build
@@ -199,6 +222,7 @@ jobs:
           BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
           IS_DRY_RUN: ${{ steps.meta.outputs.dry_run }}
           ADHOC_FALLBACK: ${{ steps.signing.outputs.adhoc_fallback }}
+          KEYCHAIN_PATH: ${{ steps.signing.outputs.keychain_path }}
           DEVELOPER_ID_APPLICATION: ${{ steps.signing.outputs.adhoc_fallback != 'true' && secrets.DEVELOPER_ID_APPLICATION || '' }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APP_STORE_CONNECT_API_KEY_PATH: ${{ steps.signing.outputs.api_key_path }}
@@ -212,6 +236,10 @@ jobs:
             --build-number "$BUILD_NUMBER"
             --skip-tests
           )
+
+          if [[ -n "${KEYCHAIN_PATH:-}" ]]; then
+            ARGS+=(--keychain "$KEYCHAIN_PATH")
+          fi
 
           if [[ "$IS_DRY_RUN" == "true" && "$ADHOC_FALLBACK" == "true" ]]; then
             ARGS+=(--allow-adhoc --skip-notarize)
@@ -243,11 +271,21 @@ jobs:
       - name: Clean up temporary keychain and API key
         if: always()
         run: |
+          SAVED_KEYCHAINS_FILE="${RUNNER_TEMP}/saved-keychains.txt"
+          if [[ -f "$SAVED_KEYCHAINS_FILE" ]]; then
+            RESTORE_KEYCHAINS=()
+            while IFS= read -r kc; do
+              [[ -n "$kc" ]] && RESTORE_KEYCHAINS+=("$kc")
+            done < "$SAVED_KEYCHAINS_FILE"
+            if [[ "${#RESTORE_KEYCHAINS[@]}" -gt 0 ]]; then
+              security list-keychains -d user -s "${RESTORE_KEYCHAINS[@]}" || true
+            fi
+          fi
           security delete-keychain "${RUNNER_TEMP}/build.keychain-db" 2>/dev/null || true
-          rm -f "${RUNNER_TEMP}/build.keychain-db" "${RUNNER_TEMP}/AuthKey.p8" "${RUNNER_TEMP}/developer-id.p12"
+          rm -f "${RUNNER_TEMP}/build.keychain-db" "${RUNNER_TEMP}/AuthKey.p8" "${RUNNER_TEMP}/developer-id.p12" "$SAVED_KEYCHAINS_FILE"
 
       - name: Upload release artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: maskerade-${{ steps.meta.outputs.version }}
           path: |
@@ -270,18 +308,19 @@ jobs:
           SHA="build/release/Maskerade-${VERSION}.dmg.sha256"
 
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$DMG" "$SHA" --clobber
-            gh release edit "$TAG" --title "Maskerade ${VERSION}"
-          else
-            gh release create "$TAG" "$DMG" "$SHA" \
-              --target "$GITHUB_SHA" \
-              --title "Maskerade ${VERSION}" \
-              --generate-notes
+            echo "::error::GitHub Release '${TAG}' already exists; refusing to overwrite a published release."
+            exit 1
           fi
+
+          gh release create "$TAG" "$DMG" "$SHA" \
+            --target "$GITHUB_SHA" \
+            --title "Maskerade ${VERSION}" \
+            --generate-notes
 
           echo "published=true" >> "$GITHUB_OUTPUT"
 
   bump-homebrew-cask:
+    timeout-minutes: 15
     needs: release
     if: needs.release.outputs.published == 'true'
     runs-on: [self-hosted, macOS, ARM64]
@@ -297,6 +336,8 @@ jobs:
           SHA256: ${{ needs.release.outputs.sha256 }}
         run: |
           set -euo pipefail
+
+          unset HOMEBREW_NO_AUTO_UPDATE
 
           for dir in /usr/local/bin /opt/homebrew/bin; do
             if [[ -d "$dir" ]]; then
@@ -315,6 +356,21 @@ jobs:
             echo "Download 'maskerade.rb' from the 'maskerade-${VERSION}' workflow artifact and submit the initial PR to Homebrew/homebrew-cask."
             echo "See docs/RELEASING.md for step-by-step instructions. Future releases will auto-bump once merged."
             exit 0
+          fi
+
+          RELEASE_URL="https://github.com/tsndr/Maskerade/releases/download/v${VERSION}/Maskerade-${VERSION}.dmg"
+          URL_READY=0
+          for attempt in 1 2 3 4 5; do
+            if curl --fail --silent --show-error --location --head "$RELEASE_URL" >/dev/null; then
+              URL_READY=1
+              break
+            fi
+            echo "Release URL not yet reachable (attempt ${attempt}/5); retrying in 5s..."
+            sleep 5
+          done
+          if [[ "$URL_READY" -ne 1 ]]; then
+            echo "::error::Release URL did not become reachable after 5 attempts: ${RELEASE_URL}"
+            exit 1
           fi
 
           brew bump-cask-pr \

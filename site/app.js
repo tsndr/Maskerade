@@ -4,12 +4,16 @@ import {
   clampComparisonPosition,
   computeDisplayGeometry,
   getPreviewDisplays,
+  isSupportedImageFile,
   resolveTheme,
 } from "./lib/preview-model.js";
 import {
   RELEASES_API_URL,
-  formatBytes,
+  RELEASE_FETCH_TIMEOUT_MS,
+  formatReleasePresentation,
+  readCachedRelease,
   resolveLatestRelease,
+  writeCachedRelease,
 } from "./lib/release-resolver.js";
 
 const THEME_STORAGE_KEY = "maskerade-theme";
@@ -364,7 +368,7 @@ function initMultiDisplayStudio() {
   if (fileInput) {
     fileInput.addEventListener("change", () => {
       const file = fileInput.files && fileInput.files[0];
-      if (!file || !file.type.startsWith("image/")) {
+      if (!isSupportedImageFile(file)) {
         fileInput.value = "";
         return;
       }
@@ -406,17 +410,25 @@ function initCopyButtons() {
 
     button.addEventListener("click", async () => {
       const text = button.dataset.copyText;
-      if (!text || !navigator.clipboard) {
+      if (!text) {
         return;
       }
       if (resetTimer !== null) {
         window.clearTimeout(resetTimer);
       }
-      try {
-        await navigator.clipboard.writeText(text);
-        button.textContent = "Copied";
-      } catch {
-        button.textContent = "Failed";
+      const canCopy =
+        typeof navigator !== "undefined" &&
+        navigator.clipboard &&
+        typeof navigator.clipboard.writeText === "function";
+      if (!canCopy) {
+        button.textContent = "Unavailable";
+      } else {
+        try {
+          await navigator.clipboard.writeText(text);
+          button.textContent = "Copied";
+        } catch {
+          button.textContent = "Failed";
+        }
       }
       resetTimer = window.setTimeout(() => {
         button.textContent = originalLabel;
@@ -426,22 +438,22 @@ function initCopyButtons() {
   }
 }
 
+function getSessionStorage() {
+  try {
+    return window.sessionStorage;
+  } catch {
+    return null;
+  }
+}
+
 async function initLatestRelease() {
   const downloadLinks = Array.from(document.querySelectorAll("[data-download-link]"));
   const versionBadges = Array.from(document.querySelectorAll("[data-release-version]"));
+  const installDownloadText = document.getElementById("install-download-text");
   const releaseMeta = document.getElementById("release-meta");
   const releaseNotesLink = document.querySelector("[data-release-notes-link]");
 
-  try {
-    const response = await fetch(RELEASES_API_URL, {
-      headers: { Accept: "application/vnd.github+json" },
-    });
-    if (!response.ok) {
-      return;
-    }
-    const payload = await response.json();
-    const release = resolveLatestRelease(payload);
-
+  function applyRelease(release) {
     for (const link of downloadLinks) {
       link.href = release.downloadUrl;
     }
@@ -453,21 +465,58 @@ async function initLatestRelease() {
       }
     }
 
-    if (releaseNotesLink && release.releaseUrl) {
-      releaseNotesLink.href = release.releaseUrl;
+    const presentation = formatReleasePresentation(release);
+
+    if (installDownloadText) {
+      installDownloadText.textContent = presentation.installButtonLabel;
     }
 
-    if (releaseMeta && release.version) {
-      const parts = [release.version];
-      const formattedSize = formatBytes(release.sizeBytes);
-      if (formattedSize) {
-        parts.push(formattedSize);
-      }
-      parts.push("Universal DMG", "macOS 26.0+");
-      releaseMeta.textContent = parts.join(" · ");
+    if (releaseNotesLink) {
+      releaseNotesLink.href = presentation.notesUrl;
+      releaseNotesLink.textContent = presentation.notesLabel;
     }
+
+    if (releaseMeta) {
+      releaseMeta.textContent = presentation.metaText;
+    }
+  }
+
+  const storage = getSessionStorage();
+  const cached = readCachedRelease(storage);
+  if (cached) {
+    applyRelease(cached);
+    return;
+  }
+
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  const timeoutId = controller
+    ? window.setTimeout(() => controller.abort(), RELEASE_FETCH_TIMEOUT_MS)
+    : null;
+
+  try {
+    const fetchOptions = {
+      headers: { Accept: "application/vnd.github+json" },
+    };
+    if (controller) {
+      fetchOptions.signal = controller.signal;
+    }
+
+    const response = await fetch(RELEASES_API_URL, fetchOptions);
+    if (!response.ok) {
+      return;
+    }
+    const payload = await response.json();
+    const release = resolveLatestRelease(payload);
+    if (release.version) {
+      writeCachedRelease(storage, payload);
+    }
+    applyRelease(release);
   } catch {
-    // Keep static GitHub Releases fallback URL on network or rate-limit errors.
+    // Keep static GitHub Releases fallback URL on network, timeout, or rate-limit errors.
+  } finally {
+    if (timeoutId !== null) {
+      window.clearTimeout(timeoutId);
+    }
   }
 }
 

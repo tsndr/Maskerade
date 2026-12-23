@@ -6,11 +6,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let coordinator = WallpaperCoordinator()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // Avoid touching user wallpaper stores or launching observers during XCTest runs.
         guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else {
             return
         }
         coordinator.start()
+        if coordinator.hideMenuBarIcon && !coordinator.launchAtLogin {
+            coordinator.handleAppReopen()
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {

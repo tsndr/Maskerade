@@ -12,17 +12,25 @@ import {
   getPreviewDisplays,
   clampComparisonPosition,
   resolveTheme,
+  isSupportedImageFile,
 } from "../lib/preview-model.js";
 
 import {
   REPO_OWNER,
   REPO_NAME,
   RELEASES_FALLBACK_URL,
+  RELEASES_LIST_URL,
   RELEASES_API_URL,
+  RELEASE_CACHE_KEY,
+  RELEASE_CACHE_TTL_MS,
+  RELEASE_FETCH_TIMEOUT_MS,
   isTrustedDownloadUrl,
   sanitizeVersion,
   resolveLatestRelease,
   formatBytes,
+  readCachedRelease,
+  writeCachedRelease,
+  formatReleasePresentation,
 } from "../lib/release-resolver.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -63,21 +71,21 @@ test("computeDisplayGeometry computes accurate geometry for all presets and 1x/2
   assert.ok(Math.abs(builtinGeo.cornerPercentX - (32.6 / 3456) * 100) < 1e-10);
   assert.ok(Math.abs(builtinGeo.cornerPercentY - (32.6 / 2160) * 100) < 1e-10);
   assert.ok(Math.abs(builtinGeo.aspectRatio - 3456 / 2234) < 1e-10);
-  assert.equal(builtinGeo.specLine, "3456x2234 · 74 px bar");
+  assert.equal(builtinGeo.specLine, "3456×2234 · 74 px bar");
 
   const studio = DISPLAY_PRESETS[1];
   const studioGeo = computeDisplayGeometry(studio);
   assert.equal(studioGeo.safeHeightPx, 2830);
   assert.equal(studioGeo.menuBarPt, 25);
   assert.equal(studioGeo.cornerRadiusPx, 32.6);
-  assert.equal(studioGeo.specLine, "5120x2880 · 50 px bar");
+  assert.equal(studioGeo.specLine, "5120×2880 · 50 px bar");
 
   const external4k = DISPLAY_PRESETS[2];
   const extGeo = computeDisplayGeometry(external4k);
   assert.equal(extGeo.safeHeightPx, 2112);
   assert.equal(extGeo.menuBarPt, 24);
   assert.equal(extGeo.cornerRadiusPx, 32.6);
-  assert.equal(extGeo.specLine, "3840x2160 · 48 px bar");
+  assert.equal(extGeo.specLine, "3840×2160 · 48 px bar");
 
   const nonRetina = computeDisplayGeometry({
     width: 1920,
@@ -88,7 +96,7 @@ test("computeDisplayGeometry computes accurate geometry for all presets and 1x/2
   assert.equal(nonRetina.cornerRadiusPx, 16.3);
   assert.equal(nonRetina.menuBarPt, 24);
   assert.equal(nonRetina.safeHeightPx, 1056);
-  assert.equal(nonRetina.specLine, "1920x1080 · 24 px bar");
+  assert.equal(nonRetina.specLine, "1920×1080 · 24 px bar");
 });
 
 test("computeDisplayGeometry rejects invalid inputs", () => {
@@ -173,6 +181,21 @@ test("resolveTheme handles light, dark, auto, and unknown preferences", () => {
   assert.equal(resolveTheme("auto", false), "light");
   assert.equal(resolveTheme("sepia", true), "dark");
   assert.equal(resolveTheme(undefined, false), "light");
+});
+
+test("isSupportedImageFile accepts image MIME types and HEIC/HEIF extension fallbacks", () => {
+  assert.equal(isSupportedImageFile({ name: "photo.jpg", type: "image/jpeg" }), true);
+  assert.equal(isSupportedImageFile({ name: "photo.heic", type: "image/heic" }), true);
+  assert.equal(isSupportedImageFile({ name: "photo.heic", type: "" }), true);
+  assert.equal(isSupportedImageFile({ name: "PHOTO.HEIF", type: "" }), true);
+  assert.equal(isSupportedImageFile({ name: "wall.heic", type: "application/octet-stream" }), true);
+  assert.equal(isSupportedImageFile({ name: "wall.webp", type: "" }), true);
+
+  assert.equal(isSupportedImageFile({ name: "doc.pdf", type: "application/pdf" }), false);
+  assert.equal(isSupportedImageFile({ name: "spoof.heic", type: "text/html" }), false);
+  assert.equal(isSupportedImageFile({ name: "notes.txt", type: "" }), false);
+  assert.equal(isSupportedImageFile(null), false);
+  assert.equal(isSupportedImageFile(undefined), false);
 });
 
 test("release-resolver constants and isTrustedDownloadUrl validation", () => {
@@ -386,6 +409,105 @@ test("formatBytes formats byte counts and rejects non-positive or invalid values
   assert.equal(formatBytes(null), null);
 });
 
+test("release cache helpers enforce TTL, re-validate payloads, and ignore storage errors", () => {
+  assert.equal(RELEASE_CACHE_TTL_MS, 10 * 60 * 1000);
+  assert.equal(RELEASE_FETCH_TIMEOUT_MS, 6000);
+
+  const backing = new Map();
+  const storage = {
+    getItem: (key) => (backing.has(key) ? backing.get(key) : null),
+    setItem: (key, value) => backing.set(key, value),
+  };
+
+  const payload = {
+    tag_name: "v1.0.0",
+    draft: false,
+    prerelease: false,
+    html_url: "https://github.com/tsndr/Maskerade/releases/tag/v1.0.0",
+    assets: [
+      {
+        name: "Maskerade-1.0.0.dmg",
+        size: 4404019,
+        browser_download_url:
+          "https://github.com/tsndr/Maskerade/releases/download/v1.0.0/Maskerade-1.0.0.dmg",
+      },
+    ],
+  };
+
+  const t0 = 1_700_000_000_000;
+  assert.equal(writeCachedRelease(storage, payload, t0), true);
+  assert.ok(backing.has(RELEASE_CACHE_KEY));
+
+  const fresh = readCachedRelease(storage, t0 + 60_000);
+  assert.equal(fresh.version, "v1.0.0");
+  assert.equal(fresh.isDirectDownload, true);
+
+  assert.equal(readCachedRelease(storage, t0 + RELEASE_CACHE_TTL_MS), null);
+  assert.equal(readCachedRelease(storage, t0 - 1), null);
+
+  backing.set(RELEASE_CACHE_KEY, "{not-valid-json");
+  assert.equal(readCachedRelease(storage, t0 + 1000), null);
+
+  const throwingStorage = {
+    getItem() {
+      throw new Error("denied");
+    },
+    setItem() {
+      throw new Error("denied");
+    },
+  };
+  assert.equal(writeCachedRelease(throwingStorage, payload, t0), false);
+  assert.equal(readCachedRelease(throwingStorage, t0), null);
+});
+
+test("formatReleasePresentation distinguishes direct DMG vs GitHub Releases fallback and preserves /releases link", () => {
+  const direct = formatReleasePresentation({
+    version: "v1.0.0",
+    downloadUrl:
+      "https://github.com/tsndr/Maskerade/releases/download/v1.0.0/Maskerade-1.0.0.dmg",
+    releaseUrl: "https://github.com/tsndr/Maskerade/releases/tag/v1.0.0",
+    assetName: "Maskerade-1.0.0.dmg",
+    sizeBytes: 4404019,
+    isDirectDownload: true,
+  });
+  assert.deepEqual(direct, {
+    installButtonLabel: "Download DMG",
+    metaText: "v1.0.0 · 4.2 MB · Universal DMG · macOS 26.0+",
+    notesUrl: "https://github.com/tsndr/Maskerade/releases/tag/v1.0.0",
+    notesLabel: "Release notes",
+  });
+
+  const noDmgFallback = formatReleasePresentation({
+    version: "v1.0.0",
+    downloadUrl: RELEASES_FALLBACK_URL,
+    releaseUrl: "https://github.com/tsndr/Maskerade/releases/tag/v1.0.0",
+    assetName: null,
+    sizeBytes: null,
+    isDirectDownload: false,
+  });
+  assert.deepEqual(noDmgFallback, {
+    installButtonLabel: "View on GitHub Releases",
+    metaText: "v1.0.0 · GitHub Releases · macOS 26.0+",
+    notesUrl: "https://github.com/tsndr/Maskerade/releases/tag/v1.0.0",
+    notesLabel: "Release notes",
+  });
+
+  const genericFallback = formatReleasePresentation({
+    version: null,
+    downloadUrl: RELEASES_FALLBACK_URL,
+    releaseUrl: RELEASES_FALLBACK_URL,
+    assetName: null,
+    sizeBytes: null,
+    isDirectDownload: false,
+  });
+  assert.deepEqual(genericFallback, {
+    installButtonLabel: "View on GitHub Releases",
+    metaText: "GitHub Releases · macOS 26.0+",
+    notesUrl: RELEASES_LIST_URL,
+    notesLabel: "All releases",
+  });
+});
+
 test("site static integrity checks", (t) => {
   const indexPath = path.join(SITE_DIR, "index.html");
   if (!fs.existsSync(indexPath)) {
@@ -441,9 +563,19 @@ test("site static integrity checks", (t) => {
         new RegExp(`\\bproperty\\s*=\\s*["']${prop}["']`, "i").test(tag) &&
         /\bcontent\s*=\s*["'][^"']+["']/i.test(tag),
     );
+  const hasMetaName = (name) =>
+    metaTags.some(
+      (tag) =>
+        new RegExp(`\\bname\\s*=\\s*["']${name}["']`, "i").test(tag) &&
+        /\bcontent\s*=\s*["'][^"']+["']/i.test(tag),
+    );
   assert.ok(hasMetaProperty("og:title"), "Missing required og:title meta tag");
   assert.ok(hasMetaProperty("og:image"), "Missing required og:image meta tag");
+  assert.ok(hasMetaProperty("og:image:alt"), "Missing required og:image:alt meta tag");
+  assert.ok(hasMetaName("twitter:image:alt"), "Missing required twitter:image:alt meta tag");
 
+  assert.match(html, /apple-touch-icon\.png/, "Missing apple-touch-icon.png reference");
+  assert.doesNotMatch(html, /\bdata-download-label\b/, "Dead data-download-label attribute found");
   assert.match(html, /\brole\s*=\s*["']slider["']/i, 'Missing role="slider"');
   assert.match(html, /\brole\s*=\s*["']tablist["']/i, 'Missing role="tablist"');
 });

@@ -1,9 +1,19 @@
 import AppKit
-import ColorSync
 import CoreGraphics
 
 @MainActor
-struct DisplayInspector {
+protocol DisplayInspecting: Sendable {
+    func connectedDisplays() -> [DisplayProfile]
+    func screen(for uuid: String) -> NSScreen?
+    var isMenuBarAutoHiddenOnDesktop: Bool { get }
+}
+
+@MainActor
+struct DisplayInspector: DisplayInspecting {
+    var isMenuBarAutoHiddenOnDesktop: Bool {
+        CFPreferencesCopyAppValue("_HIHideMenuBar" as CFString, kCFPreferencesAnyApplication) as? Bool ?? false
+    }
+
     func connectedDisplays() -> [DisplayProfile] {
         let screens = NSScreen.screens
         guard let mainScreen = screens.first else {
@@ -12,10 +22,12 @@ struct DisplayInspector {
 
         let mainHeight = mainScreen.frame.size.height
         let menuBarBounds = Self.onScreenMenuBarWindowBounds()
+        var seenUUIDs = Set<String>()
 
         return screens.compactMap { screen in
             guard let displayID = Self.displayID(for: screen),
-                  let uuid = Self.displayUUID(for: displayID)
+                  let uuid = Self.displayUUID(for: displayID),
+                  seenUUIDs.insert(uuid).inserted
             else {
                 return nil
             }
@@ -40,7 +52,8 @@ struct DisplayInspector {
                 pixelWidth: pixelWidth,
                 pixelHeight: pixelHeight,
                 backingScaleFactor: scale,
-                menuBarHeightPx: menuBarHeightPx
+                menuBarHeightPx: menuBarHeightPx,
+                isBuiltIn: CGDisplayIsBuiltin(displayID) != 0
             )
         }
     }
@@ -59,6 +72,36 @@ struct DisplayInspector {
         return nil
     }
 
+    static func filterMenuBarWindowBounds(
+        from windowInfoList: [[String: Any]],
+        menuLevel: Int = Int(CGWindowLevelForKey(.mainMenuWindow))
+    ) -> [CGRect] {
+        var boundsList: [CGRect] = []
+        for info in windowInfoList {
+            guard let layer = info[kCGWindowLayer as String] as? Int,
+                  layer == menuLevel
+            else {
+                continue
+            }
+
+            let ownerName = info[kCGWindowOwnerName as String] as? String
+            guard ownerName == nil || ownerName == "Window Server" || ownerName == "WindowServer" else {
+                continue
+            }
+
+            guard let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+                  let rect = CGRect(dictionaryRepresentation: boundsDict),
+                  rect.size.height > 0,
+                  rect.size.height <= DisplayProfile.maxMenuBarHeightPoints
+            else {
+                continue
+            }
+
+            boundsList.append(rect)
+        }
+        return boundsList
+    }
+
     private static func displayID(for screen: NSScreen) -> CGDirectDisplayID? {
         guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
             return nil
@@ -75,7 +118,6 @@ struct DisplayInspector {
     }
 
     private static func onScreenMenuBarWindowBounds() -> [CGRect] {
-        let menuLevel = Int(CGWindowLevelForKey(.mainMenuWindow))
         guard let windowInfoList = CGWindowListCopyWindowInfo(
             [.optionOnScreenOnly],
             kCGNullWindowID
@@ -83,17 +125,6 @@ struct DisplayInspector {
             return []
         }
 
-        var boundsList: [CGRect] = []
-        for info in windowInfoList {
-            guard let layer = info[kCGWindowLayer as String] as? Int,
-                  layer == menuLevel,
-                  let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
-                  let rect = CGRect(dictionaryRepresentation: boundsDict)
-            else {
-                continue
-            }
-            boundsList.append(rect)
-        }
-        return boundsList
+        return filterMenuBarWindowBounds(from: windowInfoList)
     }
 }

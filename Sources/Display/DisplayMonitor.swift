@@ -1,10 +1,66 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import os
+
+private final class MonitorCleanupState: @unchecked Sendable {
+    private struct Entry {
+        let center: NotificationCenter
+        let token: NSObjectProtocol
+    }
+
+    private struct Storage {
+        var entries: [Entry] = []
+        var displayTask: Task<Void, Never>?
+        var spaceTask: Task<Void, Never>?
+    }
+
+    private let lock = OSAllocatedUnfairLock(uncheckedState: Storage())
+
+    var isEmpty: Bool {
+        lock.withLockUnchecked { $0.entries.isEmpty }
+    }
+
+    func append(center: NotificationCenter, token: NSObjectProtocol) {
+        lock.withLockUnchecked { $0.entries.append(Entry(center: center, token: token)) }
+    }
+
+    func setDisplayTask(_ task: Task<Void, Never>?) {
+        let previous = lock.withLockUnchecked { storage -> Task<Void, Never>? in
+            let old = storage.displayTask
+            storage.displayTask = task
+            return old
+        }
+        previous?.cancel()
+    }
+
+    func setSpaceTask(_ task: Task<Void, Never>?) {
+        let previous = lock.withLockUnchecked { storage -> Task<Void, Never>? in
+            let old = storage.spaceTask
+            storage.spaceTask = task
+            return old
+        }
+        previous?.cancel()
+    }
+
+    func cancelAndRemoveAll() {
+        let snapshot = lock.withLockUnchecked { storage -> Storage in
+            let current = storage
+            storage = Storage()
+            return current
+        }
+        snapshot.displayTask?.cancel()
+        snapshot.spaceTask?.cancel()
+        for entry in snapshot.entries {
+            entry.center.removeObserver(entry.token)
+        }
+    }
+}
 
 @MainActor
 final class DisplayMonitor {
     static let screenIsUnlockedNotification = Notification.Name("com.apple.screenIsUnlocked")
+    private static let unlockGraceDelay: Duration = .milliseconds(250)
 
     private let displayDebounce: Duration
     private let spaceDebounce: Duration
@@ -15,12 +71,9 @@ final class DisplayMonitor {
     private let onDisplaysChanged: @MainActor () async -> Void
     private let onActiveSpaceChanged: @MainActor () async -> Void
 
-    private var defaultObservers: [NSObjectProtocol] = []
-    private var workspaceObservers: [NSObjectProtocol] = []
-    private var distributedObservers: [NSObjectProtocol] = []
-    private var displayDebounceTask: Task<Void, Never>?
-    private var spaceDebounceTask: Task<Void, Never>?
+    private let cleanup = MonitorCleanupState()
     private var pendingDisplaysChangedAfterUnlock: Bool = false
+    private var pendingSpaceChangedAfterUnlock: Bool = false
 
     init(
         displayDebounce: Duration = .milliseconds(750),
@@ -42,13 +95,16 @@ final class DisplayMonitor {
         self.onActiveSpaceChanged = onActiveSpaceChanged
     }
 
-    func start() {
-        guard defaultObservers.isEmpty && workspaceObservers.isEmpty && distributedObservers.isEmpty else {
-            return
-        }
+    deinit {
+        cleanup.cancelAndRemoveAll()
+    }
 
-        defaultObservers.append(
-            defaultCenter.addObserver(
+    func start() {
+        guard cleanup.isEmpty else { return }
+
+        cleanup.append(
+            center: defaultCenter,
+            token: defaultCenter.addObserver(
                 forName: NSApplication.didChangeScreenParametersNotification,
                 object: nil,
                 queue: .main
@@ -59,9 +115,15 @@ final class DisplayMonitor {
             }
         )
 
-        for name in [NSWorkspace.screensDidWakeNotification, NSWorkspace.didWakeNotification] {
-            workspaceObservers.append(
-                workspaceCenter.addObserver(
+        let workspaceDisplayNotifications: [Notification.Name] = [
+            NSWorkspace.screensDidWakeNotification,
+            NSWorkspace.didWakeNotification,
+            NSWorkspace.sessionDidBecomeActiveNotification,
+        ]
+        for name in workspaceDisplayNotifications {
+            cleanup.append(
+                center: workspaceCenter,
+                token: workspaceCenter.addObserver(
                     forName: name,
                     object: nil,
                     queue: .main
@@ -73,8 +135,9 @@ final class DisplayMonitor {
             )
         }
 
-        workspaceObservers.append(
-            workspaceCenter.addObserver(
+        cleanup.append(
+            center: workspaceCenter,
+            token: workspaceCenter.addObserver(
                 forName: NSWorkspace.activeSpaceDidChangeNotification,
                 object: nil,
                 queue: .main
@@ -85,8 +148,9 @@ final class DisplayMonitor {
             }
         )
 
-        distributedObservers.append(
-            distributedCenter.addObserver(
+        cleanup.append(
+            center: distributedCenter,
+            token: distributedCenter.addObserver(
                 forName: Self.screenIsUnlockedNotification,
                 object: nil,
                 queue: .main
@@ -99,39 +163,20 @@ final class DisplayMonitor {
     }
 
     func stop() {
-        displayDebounceTask?.cancel()
-        displayDebounceTask = nil
-        spaceDebounceTask?.cancel()
-        spaceDebounceTask = nil
         pendingDisplaysChangedAfterUnlock = false
-
-        for token in defaultObservers {
-            defaultCenter.removeObserver(token)
-        }
-        defaultObservers.removeAll()
-
-        for token in workspaceObservers {
-            workspaceCenter.removeObserver(token)
-        }
-        workspaceObservers.removeAll()
-
-        for token in distributedObservers {
-            distributedCenter.removeObserver(token)
-        }
-        distributedObservers.removeAll()
+        pendingSpaceChangedAfterUnlock = false
+        cleanup.cancelAndRemoveAll()
     }
 
-    private func scheduleDisplaysChanged() {
-        if isScreenLocked() {
+    private func scheduleDisplaysChanged(fromUnlock: Bool = false) {
+        if !fromUnlock && isScreenLocked() {
             pendingDisplaysChangedAfterUnlock = true
-            displayDebounceTask?.cancel()
-            displayDebounceTask = nil
+            cleanup.setDisplayTask(nil)
             return
         }
 
-        displayDebounceTask?.cancel()
         let delay = displayDebounce
-        displayDebounceTask = Task { @MainActor [weak self] in
+        let task = Task { @MainActor [weak self] in
             do {
                 try await Task.sleep(for: delay)
             } catch {
@@ -139,34 +184,74 @@ final class DisplayMonitor {
             }
             guard !Task.isCancelled, let self else { return }
             if self.isScreenLocked() {
-                self.pendingDisplaysChangedAfterUnlock = true
-                return
+                if fromUnlock {
+                    do {
+                        try await Task.sleep(for: max(delay, Self.unlockGraceDelay))
+                    } catch {
+                        return
+                    }
+                    guard !Task.isCancelled else { return }
+                }
+                if self.isScreenLocked() {
+                    self.pendingDisplaysChangedAfterUnlock = true
+                    return
+                }
             }
             self.pendingDisplaysChangedAfterUnlock = false
+            self.pendingSpaceChangedAfterUnlock = false
             await self.onDisplaysChanged()
         }
+        cleanup.setDisplayTask(task)
     }
 
     private func handleScreenUnlocked() {
-        guard pendingDisplaysChangedAfterUnlock else { return }
+        let needsDisplayReconcile = pendingDisplaysChangedAfterUnlock
+        let needsSpaceReconcile = pendingSpaceChangedAfterUnlock
+        guard needsDisplayReconcile || needsSpaceReconcile else { return }
+
         pendingDisplaysChangedAfterUnlock = false
-        scheduleDisplaysChanged()
+        pendingSpaceChangedAfterUnlock = false
+
+        if needsDisplayReconcile {
+            scheduleDisplaysChanged(fromUnlock: true)
+        } else if needsSpaceReconcile {
+            scheduleSpaceChanged(fromUnlock: true)
+        }
     }
 
-    private func scheduleSpaceChanged() {
-        guard !isScreenLocked() else { return }
+    private func scheduleSpaceChanged(fromUnlock: Bool = false) {
+        if !fromUnlock && isScreenLocked() {
+            pendingSpaceChangedAfterUnlock = true
+            cleanup.setSpaceTask(nil)
+            return
+        }
 
-        spaceDebounceTask?.cancel()
         let delay = spaceDebounce
-        spaceDebounceTask = Task { @MainActor [weak self] in
+        let task = Task { @MainActor [weak self] in
             do {
                 try await Task.sleep(for: delay)
             } catch {
                 return
             }
-            guard !Task.isCancelled, let self, !self.isScreenLocked() else { return }
+            guard !Task.isCancelled, let self else { return }
+            if self.isScreenLocked() {
+                if fromUnlock {
+                    do {
+                        try await Task.sleep(for: max(delay, Self.unlockGraceDelay))
+                    } catch {
+                        return
+                    }
+                    guard !Task.isCancelled else { return }
+                }
+                if self.isScreenLocked() {
+                    self.pendingSpaceChangedAfterUnlock = true
+                    return
+                }
+            }
+            self.pendingSpaceChangedAfterUnlock = false
             await self.onActiveSpaceChanged()
         }
+        cleanup.setSpaceTask(task)
     }
 
     static func isCurrentSessionScreenLocked() -> Bool {

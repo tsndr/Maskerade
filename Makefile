@@ -8,6 +8,7 @@ DEBUG_APP     := $(DERIVED_DATA)/Build/Products/Debug/$(APP_NAME).app
 RELEASE_APP   := $(DERIVED_DATA)/Build/Products/Release/$(APP_NAME).app
 INSTALL_DIR   := /Applications
 INSTALLED_APP := $(INSTALL_DIR)/$(APP_NAME).app
+PROJECT_DIRS  := $(shell find Sources Tests Resources -type d 2>/dev/null)
 
 .PHONY: help project build release package test test-release run install uninstall clean
 
@@ -15,11 +16,15 @@ help: ## List available commands
 	@echo "Available commands:"
 	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z0-9_-]+:.*## / {printf "  \033[36m%-14s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
-$(PROJECT): project.yml
+$(PROJECT): project.yml $(PROJECT_DIRS)
+	@command -v xcodegen >/dev/null 2>&1 || { echo "Error: xcodegen not found (install with: brew install xcodegen)" >&2; exit 1; }
 	xcodegen generate
+	@touch $(PROJECT)
 
 project: ## Generate Maskerade.xcodeproj with XcodeGen
+	@command -v xcodegen >/dev/null 2>&1 || { echo "Error: xcodegen not found (install with: brew install xcodegen)" >&2; exit 1; }
 	xcodegen generate
+	@touch $(PROJECT)
 
 build: $(PROJECT) ## Build Debug configuration
 	xcodebuild build \
@@ -29,13 +34,15 @@ build: $(PROJECT) ## Build Debug configuration
 		-destination platform=macOS \
 		-derivedDataPath $(DERIVED_DATA)
 
-release: $(PROJECT) ## Build Release configuration
+release: $(PROJECT) ## Build universal Release configuration
 	xcodebuild build \
 		-project $(PROJECT) \
 		-scheme $(SCHEME) \
 		-configuration Release \
-		-destination platform=macOS \
-		-derivedDataPath $(DERIVED_DATA)
+		-destination generic/platform=macOS \
+		-derivedDataPath $(DERIVED_DATA) \
+		ARCHS="arm64 x86_64" \
+		ONLY_ACTIVE_ARCH=NO
 
 package: $(PROJECT) ## Build local ad-hoc universal DMG
 	./scripts/release.sh --allow-adhoc --skip-notarize --skip-tests

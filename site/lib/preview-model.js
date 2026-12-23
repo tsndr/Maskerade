@@ -88,7 +88,7 @@ export function computeDisplayGeometry(display) {
   const cornerPercentX = (cornerRadiusPx / width) * 100;
   const cornerPercentY = (cornerRadiusPx / safeHeightPx) * 100;
   const aspectRatio = width / height;
-  const specLine = `${width}x${height} · ${barPx} px bar`;
+  const specLine = `${width}×${height} · ${barPx} px bar`;
 
   return {
     barPercent,
@@ -139,4 +139,20 @@ export function resolveTheme(preference, systemPrefersDark) {
     return "dark";
   }
   return systemPrefersDark ? "dark" : "light";
+}
+
+const IMAGE_EXTENSION_RE = /\.(?:png|jpe?g|webp|gif|avif|bmp|tiff?|heic|heif)$/i;
+
+export function isSupportedImageFile(file) {
+  if (!file || typeof file !== "object") {
+    return false;
+  }
+  const mime = typeof file.type === "string" ? file.type.trim().toLowerCase() : "";
+  if (mime.startsWith("image/")) {
+    return true;
+  }
+  if (mime !== "" && mime !== "application/octet-stream") {
+    return false;
+  }
+  return typeof file.name === "string" && IMAGE_EXTENSION_RE.test(file.name.trim());
 }

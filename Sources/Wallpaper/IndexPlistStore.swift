@@ -5,11 +5,12 @@ enum IndexPlistApplyOutcome: Equatable, Sendable {
     case updated
 }
 
-enum IndexPlistStoreError: LocalizedError, Sendable {
+enum IndexPlistStoreError: LocalizedError, Equatable, Sendable {
     case plistNotFound(URL)
     case unreadablePlist(URL)
     case invalidSchema(String)
     case serializationFailed
+    case backupNotFound
 
     var errorDescription: String? {
         switch self {
@@ -21,6 +22,8 @@ enum IndexPlistStoreError: LocalizedError, Sendable {
             return "Unexpected wallpaper store schema: \(detail)."
         case .serializationFailed:
             return "Failed to serialize updated wallpaper store."
+        case .backupNotFound:
+            return "No wallpaper store backup was found to restore."
         }
     }
 }
@@ -29,68 +32,53 @@ struct IndexPlistStore: Sendable {
     static let imageProviderID = "com.apple.wallpaper.choice.image"
 
     let plistURL: URL
+    let backupURL: URL
 
-    init(plistURL: URL? = nil) {
+    private var legacyBackupURL: URL {
+        plistURL
+            .deletingLastPathComponent()
+            .appendingPathComponent("Index.plist.maskerade.bak", isDirectory: false)
+    }
+
+    var hasBackup: Bool {
+        let fm = FileManager.default
+        return fm.fileExists(atPath: backupURL.path) || fm.fileExists(atPath: legacyBackupURL.path)
+    }
+
+    init(plistURL: URL? = nil, backupURL: URL? = nil) {
+        let appSupport = FileManager.default.urls(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask
+        ).first ?? URL(fileURLWithPath: NSHomeDirectory())
+            .appendingPathComponent("Library/Application Support", isDirectory: true)
+
         if let plistURL {
             self.plistURL = plistURL
+            self.backupURL = backupURL ?? plistURL
+                .deletingLastPathComponent()
+                .appendingPathComponent("Index.plist.maskerade.bak", isDirectory: false)
         } else {
-            let appSupport = FileManager.default.urls(
-                for: .applicationSupportDirectory,
-                in: .userDomainMask
-            ).first ?? URL(fileURLWithPath: NSHomeDirectory())
-                .appendingPathComponent("Library/Application Support", isDirectory: true)
             self.plistURL = appSupport
                 .appendingPathComponent("com.apple.wallpaper/Store/Index.plist", isDirectory: false)
+            self.backupURL = backupURL ?? appSupport
+                .appendingPathComponent("Maskerade/Backups/Index.plist.bak", isDirectory: false)
         }
     }
 
     func isInSync(assignments: [String: URL]) throws -> Bool {
         guard !assignments.isEmpty else { return true }
         let root = try loadRootDictionary()
-
-        guard let displaysDict = root["Displays"] as? NSDictionary,
-              let spacesDict = root["Spaces"] as? NSDictionary
-        else {
-            throw IndexPlistStoreError.invalidSchema("Missing top-level Displays or Spaces dictionary")
-        }
-
-        for (uuid, targetURL) in assignments {
-            guard let displayEntry = displaysDict[uuid] as? NSDictionary,
-                  Self.urlsMatch(Self.extractImageURLString(from: displayEntry), targetURL: targetURL)
-            else {
-                return false
-            }
-
-            for spaceValue in spacesDict.allValues {
-                guard let space = spaceValue as? NSDictionary,
-                      let spaceDisplays = space["Displays"] as? NSDictionary,
-                      let spaceDisplayEntry = spaceDisplays[uuid] as? NSDictionary,
-                      Self.urlsMatch(Self.extractImageURLString(from: spaceDisplayEntry), targetURL: targetURL)
-                else {
-                    return false
-                }
-
-                if spaceDisplays.count == 1,
-                   assignments.count == 1,
-                   let defaultEntry = space["Default"] as? NSDictionary,
-                   !Self.urlsMatch(Self.extractImageURLString(from: defaultEntry), targetURL: targetURL)
-                {
-                    return false
-                }
-            }
-        }
-
-        return true
+        return try isInSync(root: root, assignments: assignments)
     }
 
     func apply(assignments: [String: URL], force: Bool = false) throws -> IndexPlistApplyOutcome {
         guard !assignments.isEmpty else { return .alreadyInSync }
 
-        if !force, try isInSync(assignments: assignments) {
+        let root = try loadRootDictionary()
+
+        if !force, try isInSync(root: root, assignments: assignments) {
             return .alreadyInSync
         }
-
-        let root = try loadRootDictionary()
 
         guard let systemDefault = root["SystemDefault"] as? NSDictionary,
               let displaysDict = root["Displays"] as? NSMutableDictionary,
@@ -119,13 +107,24 @@ struct IndexPlistStore: Sendable {
                 let perSpaceDesktop = try Self.makeDesktopDictionary(for: targetURL, timestamp: now)
                 try Self.setDesktop(perSpaceDesktop, forKey: uuid, in: spaceDisplays, template: systemDefault)
 
-                // Match set.sh when a Space only contains this single display, while never bleeding
-                // into SystemDefault so newly connected displays don't inherit another screen's mask.
                 if spaceDisplays.count == 1, assignments.count == 1 {
                     let defaultDesktop = try Self.makeDesktopDictionary(for: targetURL, timestamp: now)
                     try Self.setDesktop(defaultDesktop, forKey: "Default", in: space, template: systemDefault)
                 }
             }
+        }
+
+        if assignments.count == 1,
+           let targetURL = assignments.values.first,
+           root["AllSpacesAndDisplays"] is NSMutableDictionary
+        {
+            let allSpacesDesktop = try Self.makeDesktopDictionary(for: targetURL, timestamp: now)
+            try Self.setDesktop(
+                allSpacesDesktop,
+                forKey: "AllSpacesAndDisplays",
+                in: root,
+                template: systemDefault
+            )
         }
 
         let outputData: Data
@@ -141,6 +140,86 @@ struct IndexPlistStore: Sendable {
 
         try outputData.write(to: plistURL, options: .atomic)
         return .updated
+    }
+
+    func restoreBackup() throws {
+        let fm = FileManager.default
+        let sourceBackupURL: URL
+        if fm.fileExists(atPath: backupURL.path) {
+            sourceBackupURL = backupURL
+        } else if fm.fileExists(atPath: legacyBackupURL.path) {
+            sourceBackupURL = legacyBackupURL
+        } else {
+            throw IndexPlistStoreError.backupNotFound
+        }
+
+        let data: Data
+        do {
+            data = try Data(contentsOf: sourceBackupURL)
+        } catch {
+            throw IndexPlistStoreError.unreadablePlist(sourceBackupURL)
+        }
+
+        var format = PropertyListSerialization.PropertyListFormat.binary
+        guard let plist = try? PropertyListSerialization.propertyList(
+            from: data,
+            options: [],
+            format: &format
+        ),
+            plist is NSDictionary
+        else {
+            throw IndexPlistStoreError.unreadablePlist(sourceBackupURL)
+        }
+
+        try fm.createDirectory(
+            at: plistURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try data.write(to: plistURL, options: .atomic)
+    }
+
+    private func isInSync(root: NSDictionary, assignments: [String: URL]) throws -> Bool {
+        guard let displaysDict = root["Displays"] as? NSDictionary,
+              let spacesDict = root["Spaces"] as? NSDictionary
+        else {
+            throw IndexPlistStoreError.invalidSchema("Missing top-level Displays or Spaces dictionary")
+        }
+
+        for (uuid, targetURL) in assignments {
+            guard let displayEntry = displaysDict[uuid] as? NSDictionary,
+                  Self.urlsMatch(Self.extractImageURLString(from: displayEntry), targetURL: targetURL)
+            else {
+                return false
+            }
+
+            for spaceValue in spacesDict.allValues {
+                guard let space = spaceValue as? NSDictionary else { continue }
+                guard let spaceDisplays = space["Displays"] as? NSDictionary,
+                      let spaceDisplayEntry = spaceDisplays[uuid] as? NSDictionary,
+                      Self.urlsMatch(Self.extractImageURLString(from: spaceDisplayEntry), targetURL: targetURL)
+                else {
+                    return false
+                }
+
+                if spaceDisplays.count == 1,
+                   assignments.count == 1,
+                   let defaultEntry = space["Default"] as? NSDictionary,
+                   !Self.urlsMatch(Self.extractImageURLString(from: defaultEntry), targetURL: targetURL)
+                {
+                    return false
+                }
+            }
+        }
+
+        if assignments.count == 1,
+           let targetURL = assignments.values.first,
+           let allSpacesEntry = root["AllSpacesAndDisplays"] as? NSDictionary,
+           !Self.urlsMatch(Self.extractImageURLString(from: allSpacesEntry), targetURL: targetURL)
+        {
+            return false
+        }
+
+        return true
     }
 
     private func loadRootDictionary() throws -> NSMutableDictionary {
@@ -170,11 +249,13 @@ struct IndexPlistStore: Sendable {
     }
 
     private func createOneTimeBackupIfNeeded() {
-        let backupURL = plistURL
-            .deletingLastPathComponent()
-            .appendingPathComponent("Index.plist.maskerade.bak", isDirectory: false)
-        guard !FileManager.default.fileExists(atPath: backupURL.path) else { return }
-        try? FileManager.default.copyItem(at: plistURL, to: backupURL)
+        guard !hasBackup else { return }
+        let fm = FileManager.default
+        try? fm.createDirectory(
+            at: backupURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try? fm.copyItem(at: plistURL, to: backupURL)
     }
 
     private static func setDesktop(
@@ -191,9 +272,12 @@ struct IndexPlistStore: Sendable {
             container[key] = entry
         }
 
-        // macOS WallpaperAgent ignores and strips "Desktop" unless "Type" is "individual".
-        // Convert "linked" entries to "individual" while preserving the linked Idle/lock-screen payload.
-        if entry["Idle"] == nil {
+        // Convert "linked" entries to "individual" while preserving the active linked lock screen.
+        if (entry["Type"] as? String) == "linked",
+           let linked = entry["Linked"] as? NSDictionary
+        {
+            entry["Idle"] = try deepMutableCopy(of: linked)
+        } else if entry["Idle"] == nil {
             if let linked = entry["Linked"] as? NSDictionary {
                 entry["Idle"] = try deepMutableCopy(of: linked)
             } else if let templateIdle = template["Idle"] as? NSDictionary {

@@ -189,7 +189,244 @@ final class IndexPlistStoreTests: XCTestCase {
         )
     }
 
+    func testSingleDisplayUpdatesAndSyncsSpaceDefault() throws {
+        let oldURL = URL(fileURLWithPath: "/System/Library/Old.heic")
+        let targetURL = URL(fileURLWithPath: "/tmp/single_masked.png")
+        let oldEntry = try makeEntry(url: oldURL)
+        let targetEntry = try makeEntry(url: targetURL)
+
+        let rootFixture: [String: Any] = [
+            "SystemDefault": oldEntry,
+            "Displays": [
+                "UUID-ONLY": targetEntry,
+            ],
+            "Spaces": [
+                "SPACE-1": [
+                    "Default": oldEntry,
+                    "Displays": [
+                        "UUID-ONLY": targetEntry,
+                    ],
+                ],
+            ],
+        ]
+        try writeRawPlist(rootFixture)
+
+        let store = IndexPlistStore(plistURL: plistURL)
+        let assignments = ["UUID-ONLY": targetURL]
+
+        XCTAssertFalse(try store.isInSync(assignments: assignments))
+        XCTAssertEqual(try store.apply(assignments: assignments, force: false), .updated)
+
+        let root = try readRawPlist()
+        let spaces = try XCTUnwrap(root["Spaces"] as? NSDictionary)
+        let space1 = try XCTUnwrap(spaces["SPACE-1"] as? NSDictionary)
+        let spaceDefault = try XCTUnwrap(space1["Default"] as? NSDictionary)
+        XCTAssertEqual(
+            IndexPlistStore.extractImageURLString(from: spaceDefault),
+            targetURL.absoluteString
+        )
+
+        XCTAssertTrue(try store.isInSync(assignments: assignments))
+        XCTAssertEqual(try store.apply(assignments: assignments, force: false), .alreadyInSync)
+    }
+
+    func testSingleDisplayUpdatesAndSyncsAllSpacesAndDisplays() throws {
+        let oldURL = URL(fileURLWithPath: "/System/Library/Old.heic")
+        let targetURL = URL(fileURLWithPath: "/tmp/all_spaces_masked.png")
+        let oldEntry = try makeEntry(url: oldURL)
+        let targetEntry = try makeEntry(url: targetURL)
+
+        let rootFixture: [String: Any] = [
+            "SystemDefault": oldEntry,
+            "AllSpacesAndDisplays": oldEntry,
+            "Displays": [
+                "UUID-ONLY": targetEntry,
+            ],
+            "Spaces": [
+                "SPACE-1": [
+                    "Default": targetEntry,
+                    "Displays": [
+                        "UUID-ONLY": targetEntry,
+                    ],
+                ],
+            ],
+        ]
+        try writeRawPlist(rootFixture)
+
+        let store = IndexPlistStore(plistURL: plistURL)
+        let assignments = ["UUID-ONLY": targetURL]
+
+        XCTAssertFalse(try store.isInSync(assignments: assignments))
+        XCTAssertEqual(try store.apply(assignments: assignments, force: false), .updated)
+
+        let root = try readRawPlist()
+        let allSpaces = try XCTUnwrap(root["AllSpacesAndDisplays"] as? NSDictionary)
+        XCTAssertEqual(
+            IndexPlistStore.extractImageURLString(from: allSpaces),
+            targetURL.absoluteString
+        )
+
+        XCTAssertTrue(try store.isInSync(assignments: assignments))
+        XCTAssertEqual(try store.apply(assignments: assignments, force: false), .alreadyInSync)
+    }
+
+    func testLinkedConversionOverwritesStaleIdleWithActiveLinkedPayload() throws {
+        let staleIdleURL = URL(fileURLWithPath: "/Users/test/Pictures/stale_idle.jpg")
+        let activeLinkedURL = URL(fileURLWithPath: "/Users/test/Pictures/active_linked.jpg")
+        let targetURL = URL(fileURLWithPath: "/tmp/desktop_masked.png")
+
+        var linkedWithStaleIdle = try makeLinkedEntry(url: activeLinkedURL)
+        linkedWithStaleIdle["Idle"] = try makeDesktopPayload(url: staleIdleURL)
+
+        let rootFixture: [String: Any] = [
+            "SystemDefault": linkedWithStaleIdle,
+            "Displays": [
+                "UUID-A": linkedWithStaleIdle,
+            ],
+            "Spaces": [
+                "SPACE-1": [
+                    "Default": linkedWithStaleIdle,
+                    "Displays": [
+                        "UUID-A": linkedWithStaleIdle,
+                    ],
+                ],
+            ],
+        ]
+        try writeRawPlist(rootFixture)
+
+        let store = IndexPlistStore(plistURL: plistURL)
+        XCTAssertEqual(try store.apply(assignments: ["UUID-A": targetURL], force: false), .updated)
+
+        let root = try readRawPlist()
+        let displays = try XCTUnwrap(root["Displays"] as? NSDictionary)
+        let entry = try XCTUnwrap(displays["UUID-A"] as? NSDictionary)
+        XCTAssertEqual(entry["Type"] as? String, "individual")
+        XCTAssertNil(entry["Linked"])
+        let idle = try XCTUnwrap(entry["Idle"] as? NSDictionary)
+        XCTAssertEqual(extractURL(fromSection: idle), activeLinkedURL.absoluteString)
+    }
+
+    func testNonDictionarySpaceEntriesAreSkippedConsistentlyWithoutRewriteLoop() throws {
+        let oldURL = URL(fileURLWithPath: "/System/Library/Old.heic")
+        let targetURL = URL(fileURLWithPath: "/tmp/masked.png")
+        let oldEntry = try makeEntry(url: oldURL)
+
+        let rootFixture: [String: Any] = [
+            "SystemDefault": oldEntry,
+            "Displays": [
+                "UUID-A": oldEntry,
+            ],
+            "Spaces": [
+                "NON-DICT-STRING": "$null",
+                "NON-DICT-NUMBER": 42,
+                "SPACE-1": [
+                    "Default": oldEntry,
+                    "Displays": [
+                        "UUID-A": oldEntry,
+                    ],
+                ],
+            ],
+        ]
+        try writeRawPlist(rootFixture)
+
+        let store = IndexPlistStore(plistURL: plistURL)
+        let assignments = ["UUID-A": targetURL]
+
+        XCTAssertFalse(try store.isInSync(assignments: assignments))
+        XCTAssertEqual(try store.apply(assignments: assignments, force: false), .updated)
+        XCTAssertTrue(try store.isInSync(assignments: assignments))
+        XCTAssertEqual(try store.apply(assignments: assignments, force: false), .alreadyInSync)
+    }
+
+    func testErrorPathsBackupProtectionAndAtomicRestore() throws {
+        let store = IndexPlistStore(plistURL: plistURL)
+        let targetURL = URL(fileURLWithPath: "/tmp/first.png")
+
+        XCTAssertFalse(store.hasBackup)
+        XCTAssertThrowsError(try store.isInSync(assignments: ["UUID-A": targetURL])) { error in
+            XCTAssertEqual(error as? IndexPlistStoreError, .plistNotFound(plistURL))
+        }
+        XCTAssertThrowsError(try store.apply(assignments: ["UUID-A": targetURL])) { error in
+            XCTAssertEqual(error as? IndexPlistStoreError, .plistNotFound(plistURL))
+        }
+        XCTAssertThrowsError(try store.restoreBackup()) { error in
+            XCTAssertEqual(error as? IndexPlistStoreError, .backupNotFound)
+        }
+
+        try Data("not valid binary plist".utf8).write(to: plistURL)
+        XCTAssertThrowsError(try store.apply(assignments: ["UUID-A": targetURL])) { error in
+            XCTAssertEqual(error as? IndexPlistStoreError, .unreadablePlist(plistURL))
+        }
+
+        let originalURL = URL(fileURLWithPath: "/System/Library/Original.heic")
+        try writeFixturePlist(
+            systemDefaultURL: originalURL,
+            displayUUIDs: ["UUID-A"],
+            spaces: ["SPACE-1": ["UUID-A"]]
+        )
+
+        XCTAssertEqual(try store.apply(assignments: ["UUID-A": targetURL], force: false), .updated)
+        XCTAssertTrue(store.hasBackup)
+        let backupSnapshot = try Data(contentsOf: store.backupURL)
+
+        let secondURL = URL(fileURLWithPath: "/tmp/second.png")
+        XCTAssertEqual(try store.apply(assignments: ["UUID-A": secondURL], force: false), .updated)
+        XCTAssertEqual(try Data(contentsOf: store.backupURL), backupSnapshot)
+
+        try store.restoreBackup()
+        let restoredRoot = try readRawPlist()
+        let displays = try XCTUnwrap(restoredRoot["Displays"] as? NSDictionary)
+        let restoredEntry = try XCTUnwrap(displays["UUID-A"] as? NSDictionary)
+        XCTAssertEqual(
+            IndexPlistStore.extractImageURLString(from: restoredEntry),
+            originalURL.absoluteString
+        )
+    }
+
+    func testSymlinkedURLComparisonAndMissingSpaceDisplaysDictCreation() throws {
+        let realImageURL = tempDir.appendingPathComponent("real_wallpaper.png")
+        try Data("img".utf8).write(to: realImageURL)
+        let symlinkImageURL = tempDir.appendingPathComponent("link_wallpaper.png")
+        try FileManager.default.createSymbolicLink(at: symlinkImageURL, withDestinationURL: realImageURL)
+
+        let oldEntry = try makeEntry(url: URL(fileURLWithPath: "/System/Library/Old.heic"))
+        let rootFixture: [String: Any] = [
+            "SystemDefault": oldEntry,
+            "Displays": [
+                "UUID-A": oldEntry,
+            ],
+            "Spaces": [
+                "SPACE-NO-DISPLAYS": [
+                    "Default": oldEntry,
+                ],
+            ],
+        ]
+        try writeRawPlist(rootFixture)
+
+        let store = IndexPlistStore(plistURL: plistURL)
+        XCTAssertFalse(try store.isInSync(assignments: ["UUID-A": realImageURL]))
+        XCTAssertEqual(try store.apply(assignments: ["UUID-A": realImageURL], force: false), .updated)
+
+        let root = try readRawPlist()
+        let spaces = try XCTUnwrap(root["Spaces"] as? NSDictionary)
+        let space = try XCTUnwrap(spaces["SPACE-NO-DISPLAYS"] as? NSDictionary)
+        let spaceDisplays = try XCTUnwrap(space["Displays"] as? NSDictionary)
+        let entry = try XCTUnwrap(spaceDisplays["UUID-A"] as? NSDictionary)
+        XCTAssertEqual(
+            IndexPlistStore.extractImageURLString(from: entry),
+            realImageURL.absoluteString
+        )
+
+        XCTAssertTrue(try store.isInSync(assignments: ["UUID-A": symlinkImageURL]))
+        XCTAssertEqual(try store.apply(assignments: ["UUID-A": symlinkImageURL], force: false), .alreadyInSync)
+    }
+
     // MARK: - Helpers
+
+    private func writeRawPlist(_ root: [String: Any]) throws {
+        let data = try PropertyListSerialization.data(fromPropertyList: root, format: .binary, options: 0)
+        try data.write(to: plistURL)
+    }
 
     private func writeFixturePlist(
         systemDefaultURL: URL,

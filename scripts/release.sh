@@ -9,23 +9,23 @@ PROJECT_YML="${REPO_ROOT}/project.yml"
 VERSION=""
 BUILD_NUMBER=""
 OUTPUT_DIR="${REPO_ROOT}/build/release"
+KEYCHAIN_PATH=""
 ALLOW_ADHOC=0
 SKIP_NOTARIZE=0
 SKIP_TESTS=0
-VERIFY_PROJECT_VERSION=0
 
 usage() {
   cat <<'EOF'
 Usage: release.sh [options]
 
 Options:
-  --version <X.Y.Z>         Release version (strips optional leading v; defaults to MARKETING_VERSION in project.yml)
+  --version <X.Y.Z>         Release version (strips optional leading v; defaults to 0.0.0)
   --build-number <int>      Positive integer build number (defaults to CURRENT_PROJECT_VERSION in project.yml)
   --output-dir <path>       Output directory (defaults to <repo_root>/build/release)
+  --keychain <path>         Keychain path passed to codesign invocations
   --allow-adhoc             Allow ad-hoc signing when DEVELOPER_ID_APPLICATION is unset
   --skip-notarize           Skip Apple notarization and stapling
   --skip-tests              Skip running unit tests
-  --verify-project-version  Fail if --version does not match MARKETING_VERSION in project.yml
   -h, --help                Show this help message
 
 Environment variables:
@@ -69,6 +69,44 @@ require_cmd() {
   command -v "$1" >/dev/null 2>&1 || die "required command not found: $1"
 }
 
+notarize_artifact() {
+  local artifact_path="$1"
+  local label="$2"
+  local result_json="${WORK_DIR}/notary-${label}.json"
+  local err_log="${WORK_DIR}/notary-${label}.err"
+  local rc=0
+
+  echo "==> Submitting ${label} for notarization (${NOTARY_AUTH_MODE})"
+  xcrun notarytool submit "$artifact_path" \
+    --wait \
+    --timeout 30m \
+    --output-format json \
+    "${NOTARY_AUTH_ARGS[@]}" \
+    >"$result_json" 2>"$err_log" || rc=$?
+
+  if [[ -s "$result_json" ]]; then
+    cat "$result_json"
+  fi
+  if [[ -s "$err_log" ]]; then
+    cat "$err_log" >&2
+  fi
+
+  local notary_status=""
+  local notary_id=""
+  if [[ -s "$result_json" ]]; then
+    notary_status="$(ruby -rjson -e 'begin; puts JSON.parse(File.read(ARGV[0]))["status"].to_s; rescue; end' "$result_json")"
+    notary_id="$(ruby -rjson -e 'begin; puts JSON.parse(File.read(ARGV[0]))["id"].to_s; rescue; end' "$result_json")"
+  fi
+
+  if [[ "$rc" -ne 0 || "$notary_status" != "Accepted" ]]; then
+    if [[ -n "$notary_id" ]]; then
+      echo "==> Fetching notarization log for submission ${notary_id}" >&2
+      xcrun notarytool log "$notary_id" "${NOTARY_AUTH_ARGS[@]}" >&2 || true
+    fi
+    die "${label} notarization failed (exit: ${rc}, status: '${notary_status:-unknown}', submission id: ${notary_id:-unknown})"
+  fi
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --version)
@@ -98,6 +136,15 @@ while [[ $# -gt 0 ]]; do
       OUTPUT_DIR="${1#*=}"
       shift
       ;;
+    --keychain)
+      [[ $# -ge 2 ]] || die "--keychain requires a value"
+      KEYCHAIN_PATH="$2"
+      shift 2
+      ;;
+    --keychain=*)
+      KEYCHAIN_PATH="${1#*=}"
+      shift
+      ;;
     --allow-adhoc)
       ALLOW_ADHOC=1
       shift
@@ -108,10 +155,6 @@ while [[ $# -gt 0 ]]; do
       ;;
     --skip-tests)
       SKIP_TESTS=1
-      shift
-      ;;
-    --verify-project-version)
-      VERIFY_PROJECT_VERSION=1
       shift
       ;;
     -h|--help)
@@ -127,11 +170,10 @@ done
 
 [[ -f "$PROJECT_YML" ]] || die "project.yml not found at $PROJECT_YML"
 
-PROJECT_VERSION="$(read_project_setting MARKETING_VERSION)"
 PROJECT_BUILD_NUMBER="$(read_project_setting CURRENT_PROJECT_VERSION)"
 
 if [[ -z "$VERSION" ]]; then
-  VERSION="$PROJECT_VERSION"
+  VERSION="0.0.0"
 fi
 VERSION="${VERSION#v}"
 
@@ -147,11 +189,12 @@ if ! (LC_ALL=C; [[ "$BUILD_NUMBER" =~ ^[1-9][0-9]*$ ]]); then
   die "invalid build number '$BUILD_NUMBER' (expected positive integer)"
 fi
 
-if [[ "$VERIFY_PROJECT_VERSION" -eq 1 && "$VERSION" != "$PROJECT_VERSION" ]]; then
-  die "version '$VERSION' does not match MARKETING_VERSION '$PROJECT_VERSION' in project.yml"
-fi
-
 OUTPUT_DIR="$(resolve_path "$OUTPUT_DIR")"
+
+if [[ -n "$KEYCHAIN_PATH" ]]; then
+  KEYCHAIN_PATH="$(resolve_path "$KEYCHAIN_PATH")"
+  [[ -f "$KEYCHAIN_PATH" ]] || die "keychain not found: $KEYCHAIN_PATH"
+fi
 
 SIGNING_MODE="adhoc"
 if [[ -n "${DEVELOPER_ID_APPLICATION:-}" ]]; then
@@ -162,13 +205,24 @@ fi
 
 NOTARY_AUTH_MODE=""
 API_KEY_PATH=""
+NOTARY_AUTH_ARGS=()
 if [[ "$SIGNING_MODE" == "developer-id" && "$SKIP_NOTARIZE" -ne 1 ]]; then
   if [[ -n "${APP_STORE_CONNECT_API_KEY_PATH:-}" && -n "${APP_STORE_CONNECT_API_KEY_ID:-}" && -n "${APP_STORE_CONNECT_API_ISSUER_ID:-}" ]]; then
     API_KEY_PATH="$(resolve_path "$APP_STORE_CONNECT_API_KEY_PATH")"
     [[ -f "$API_KEY_PATH" && -r "$API_KEY_PATH" ]] || die "APP_STORE_CONNECT_API_KEY_PATH is not a readable file: $API_KEY_PATH"
     NOTARY_AUTH_MODE="api-key"
+    NOTARY_AUTH_ARGS=(
+      --key "$API_KEY_PATH"
+      --key-id "$APP_STORE_CONNECT_API_KEY_ID"
+      --issuer "$APP_STORE_CONNECT_API_ISSUER_ID"
+    )
   elif [[ -n "${APPLE_ID:-}" && -n "${APPLE_APP_PASSWORD:-}" && -n "${APPLE_TEAM_ID:-}" ]]; then
     NOTARY_AUTH_MODE="apple-id"
+    NOTARY_AUTH_ARGS=(
+      --apple-id "$APPLE_ID"
+      --password "$APPLE_APP_PASSWORD"
+      --team-id "$APPLE_TEAM_ID"
+    )
   else
     die "notarization credentials missing: set APP_STORE_CONNECT_API_KEY_PATH/APP_STORE_CONNECT_API_KEY_ID/APP_STORE_CONNECT_API_ISSUER_ID or APPLE_ID/APPLE_APP_PASSWORD/APPLE_TEAM_ID (or pass --skip-notarize)"
   fi
@@ -232,10 +286,14 @@ BUILD_ARGS=(
 )
 
 if [[ "$SIGNING_MODE" == "developer-id" ]]; then
+  CODE_SIGN_FLAGS="--timestamp --options=runtime"
+  if [[ -n "$KEYCHAIN_PATH" ]]; then
+    CODE_SIGN_FLAGS="${CODE_SIGN_FLAGS} --keychain ${KEYCHAIN_PATH}"
+  fi
   BUILD_ARGS+=(
     "CODE_SIGN_IDENTITY=${DEVELOPER_ID_APPLICATION}"
     "ENABLE_HARDENED_RUNTIME=YES"
-    "OTHER_CODE_SIGN_FLAGS=--timestamp --options=runtime"
+    "OTHER_CODE_SIGN_FLAGS=${CODE_SIGN_FLAGS}"
   )
   if [[ -n "${APPLE_TEAM_ID:-}" ]]; then
     BUILD_ARGS+=("DEVELOPMENT_TEAM=${APPLE_TEAM_ID}")
@@ -276,6 +334,34 @@ if printf '%s' "$APP_ENTITLEMENTS" | grep -Fq "com.apple.security.get-task-allow
   die "release app contains disallowed entitlement com.apple.security.get-task-allow"
 fi
 
+if [[ "$SIGNING_MODE" == "developer-id" ]]; then
+  echo "==> Verifying Developer ID signature metadata on Maskerade.app"
+  CODESIGN_INFO="$(codesign -dvv "$APP_PATH" 2>&1)"
+  if ! printf '%s\n' "$CODESIGN_INFO" | grep -Eq 'flags=.*runtime'; then
+    die "Maskerade.app is missing Hardened Runtime flag"
+  fi
+  if ! printf '%s\n' "$CODESIGN_INFO" | grep -Eq '^Timestamp='; then
+    die "Maskerade.app is missing secure timestamp"
+  fi
+  if ! printf '%s\n' "$CODESIGN_INFO" | grep -Eq '^Authority=Developer ID Application:'; then
+    die "Maskerade.app is not signed with a Developer ID Application certificate"
+  fi
+
+  if [[ "$SKIP_NOTARIZE" -ne 1 ]]; then
+    APP_ZIP="${WORK_DIR}/Maskerade-${VERSION}.zip"
+    echo "==> Archiving Maskerade.app for notarization"
+    ditto -c -k --keepParent "$APP_PATH" "$APP_ZIP"
+
+    notarize_artifact "$APP_ZIP" "app"
+    rm -f "$APP_ZIP"
+
+    echo "==> Stapling and assessing Maskerade.app"
+    xcrun stapler staple "$APP_PATH"
+    xcrun stapler validate "$APP_PATH"
+    spctl --assess --type exec -vv "$APP_PATH"
+  fi
+fi
+
 echo "==> Creating DMG"
 mkdir -p "$STAGING_DIR" "$OUTPUT_DIR"
 OUTPUT_DIR="$(cd "$OUTPUT_DIR" && pwd)"
@@ -295,46 +381,20 @@ hdiutil create \
 
 if [[ "$SIGNING_MODE" == "developer-id" ]]; then
   echo "==> Signing DMG"
-  codesign --force --sign "$DEVELOPER_ID_APPLICATION" --timestamp "$DMG_PATH"
+  DMG_SIGN_ARGS=(--force --sign "$DEVELOPER_ID_APPLICATION" --timestamp)
+  if [[ -n "$KEYCHAIN_PATH" ]]; then
+    DMG_SIGN_ARGS+=(--keychain "$KEYCHAIN_PATH")
+  fi
+  codesign "${DMG_SIGN_ARGS[@]}" "$DMG_PATH"
   codesign --verify --verbose=2 "$DMG_PATH"
 
   if [[ "$SKIP_NOTARIZE" -ne 1 ]]; then
-    echo "==> Submitting DMG for notarization (${NOTARY_AUTH_MODE})"
-    NOTARY_ARGS=(submit "$DMG_PATH" --wait --output-format json)
-    NOTARY_AUTH_ARGS=()
-    if [[ "$NOTARY_AUTH_MODE" == "api-key" ]]; then
-      NOTARY_AUTH_ARGS=(
-        --key "$API_KEY_PATH"
-        --key-id "$APP_STORE_CONNECT_API_KEY_ID"
-        --issuer "$APP_STORE_CONNECT_API_ISSUER_ID"
-      )
-    else
-      NOTARY_AUTH_ARGS=(
-        --apple-id "$APPLE_ID"
-        --password "$APPLE_APP_PASSWORD"
-        --team-id "$APPLE_TEAM_ID"
-      )
-    fi
-
-    NOTARY_RESULT_JSON="${WORK_DIR}/notary-result.json"
-    xcrun notarytool "${NOTARY_ARGS[@]}" "${NOTARY_AUTH_ARGS[@]}" > "$NOTARY_RESULT_JSON"
-    cat "$NOTARY_RESULT_JSON"
-
-    NOTARY_STATUS="$(ruby -rjson -e 'puts JSON.parse(File.read(ARGV[0]))["status"].to_s' "$NOTARY_RESULT_JSON")"
-    NOTARY_ID="$(ruby -rjson -e 'puts JSON.parse(File.read(ARGV[0]))["id"].to_s' "$NOTARY_RESULT_JSON")"
-
-    if [[ "$NOTARY_STATUS" != "Accepted" ]]; then
-      if [[ -n "$NOTARY_ID" ]]; then
-        echo "==> Fetching notarization log for submission ${NOTARY_ID}" >&2
-        xcrun notarytool log "$NOTARY_ID" "${NOTARY_AUTH_ARGS[@]}" >&2 || true
-      fi
-      die "notarization failed with status '${NOTARY_STATUS}' (submission id: ${NOTARY_ID:-unknown})"
-    fi
+    notarize_artifact "$DMG_PATH" "dmg"
 
     echo "==> Stapling and assessing DMG"
     xcrun stapler staple "$DMG_PATH"
     xcrun stapler validate "$DMG_PATH"
-    spctl --assess --type open --context context:primary-signature --verbose=2 "$DMG_PATH"
+    spctl --assess --type open --context context:primary-signature -vv "$DMG_PATH"
   fi
 fi
 

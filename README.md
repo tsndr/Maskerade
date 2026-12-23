@@ -13,6 +13,14 @@
 </p>
 
 <p align="center">
+  <a href="https://tsndr.github.io/Maskerade/">Website</a>
+  ·
+  <a href="https://github.com/tsndr/Maskerade/releases">Releases</a>
+  ·
+  <a href="CHANGELOG.md">Changelog</a>
+</p>
+
+<p align="center">
   <img src="https://img.shields.io/badge/macOS-26.0%2B-000000?style=flat-square&logo=apple&logoColor=white" alt="macOS 26.0+">
   <img src="https://img.shields.io/badge/Swift-6.0-F05138?style=flat-square&logo=swift&logoColor=white" alt="Swift 6.0">
   <img src="https://img.shields.io/badge/UI-SwiftUI-0A84FF?style=flat-square&logo=swift&logoColor=white" alt="SwiftUI">
@@ -37,6 +45,8 @@ If you like masking your macOS wallpapers with a pure-black menu bar strip and r
 
 **Maskerade** solves this automatically from the menu bar. Pick a single source image (or drop it onto the popover), and Maskerade measures each connected screen's exact pixel geometry and menu bar height, renders per-display masked wallpapers, and keeps every connected display and virtual desktop (Space) in sync.
 
+Explore the interactive multi-display preview on the [Maskerade website](https://tsndr.github.io/Maskerade/).
+
 <p align="center">
   <img src="docs/assets/multi-display-showcase.png" width="820" alt="Per-display wallpaper masking on Built-in Retina Display and Studio Display">
 </p>
@@ -46,17 +56,22 @@ If you like masking your macOS wallpapers with a pure-black menu bar strip and r
 ## Features
 
 - **Per-display geometry & menu bar detection:** Measures each screen's exact pixel dimensions, backing scale factor, notch safe area (`safeAreaInsets.top`), `visibleFrame`, and on-screen menu bar windows (`kCGMainMenuWindowLevelKey`).
-- **Apple continuous rounded corners:** Renders a pure-black menu bar strip and masks all four wallpaper corners using Apple's continuous corner Bezier curve (`16.3 pt`, scaled per display) while preserving RGB color spaces and EXIF orientation.
+- **Apple continuous rounded corners:** Renders a pure-black menu bar strip and masks all four wallpaper corners using Apple's continuous corner Bezier curve (`16.3 pt`, scaled per display) while preserving wide-gamut / HDR RGB color spaces and EXIF orientation.
 - **Every virtual desktop (Space) in sync:** Updates all connected displays across every Space in a single batched pass, and watches Space switches to catch newly created Spaces automatically.
-- **Hot-plug, wake & lock aware:** Debounces display connect/disconnect, scaling, arrangement, and wake events so Thunderbolt docks and clamshell transitions settle cleanly with zero thrashing. Events triggered while the screen is locked are deferred until unlock (`com.apple.screenIsUnlocked`).
-- **Fast cache & zero unnecessary flashes:** Rendered wallpapers are cached by source SHA-256 and display geometry for instant monitor reconnection. Cache hits skip re-rendering and UI state flashes, and if `Index.plist` is already in sync on launch or wake, Maskerade skips restarting `WallpaperAgent` completely.
-- **Stay out of your way:** Supports **Launch at Login** (`SMAppService`) and **Hide menubar icon** (keeps running silently in the background; open Maskerade again from Spotlight or Finder to bring the icon back).
+- **Hot-plug, wake, full-screen & lock aware:** Debounces display connect/disconnect, scaling, arrangement, and wake events so Thunderbolt docks and clamshell transitions settle cleanly with zero thrashing. Events triggered while locked or in full-screen are handled safely without jarring transitions.
+- **Fast cache & zero unnecessary flashes:** Rendered wallpapers are cached by source SHA-256 prefix and display geometry for instant monitor reconnection. Cache hits skip re-rendering and UI state flashes, and if `Index.plist` is already in sync on launch or wake, Maskerade skips restarting `WallpaperAgent` completely.
+- **Stays out of your way:** Supports **Launch at Login** (`SMAppService`) and **Hide menubar icon** (keeps running silently in the background; open Maskerade again from Spotlight or Finder to bring the icon back).
 
 ---
 
 ## Requirements
 
-- **macOS 26.0+**
+### Running Maskerade
+
+- **macOS 26.0+** (universal binary for Apple Silicon and Intel)
+
+### Building from source
+
 - **Xcode 26.0+**
 - **[XcodeGen](https://github.com/yonaskolb/XcodeGen)** (`brew install xcodegen`)
 
@@ -65,6 +80,12 @@ If you like masking your macOS wallpapers with a pure-black menu bar strip and r
 ## Install
 
 Download `Maskerade-<version>.dmg` from [GitHub Releases](https://github.com/tsndr/Maskerade/releases), open the disk image, and drag **Maskerade.app** into `/Applications`.
+
+To verify the downloaded DMG against its published SHA-256 checksum, download the matching `.dmg.sha256` file into the same directory and run:
+
+```sh
+shasum -a 256 -c Maskerade-1.0.0.dmg.sha256
+```
 
 Maintainers cutting signed and notarized releases should see [docs/RELEASING.md](docs/RELEASING.md).
 
@@ -107,11 +128,47 @@ open Maskerade.xcodeproj
 
 1. **Display inspection** (`DisplayInspector`) queries `NSScreen.screens` alongside Quartz `CGWindowListCopyWindowInfo` menu bar bounds and `CGDisplayCreateUUIDFromDisplayID` so even inactive external monitors report accurate menu bar heights.
 2. **Rendering** (`WallpaperRenderer`) decodes the source image via `ImageIO` with EXIF transforms, aspect-fills it below the menu bar strip into a `CoreGraphics` bitmap context, and fills all four corners with Apple's continuous corner curves at `0.95` quality.
-3. **Caching** (`SourceStore`) copies the selected source wallpaper and stores rendered outputs under `~/Library/Application Support/Maskerade/Rendered/` keyed by `<sha256>_<w>x<h>_s<scale>_b<bar>_r16.3.<ext>`, busting macOS's wallpaper URL cache automatically whenever anything changes.
-4. **Hybrid multi-Space application** (`IndexPlistStore` + `WallpaperApplier`) backs up `~/Library/Application Support/com.apple.wallpaper/Store/Index.plist` once (`Index.plist.maskerade.bak`), atomically updates `Displays[uuid]` and every `Spaces[*].Displays[uuid]` for all connected displays (converting `"linked"` entries to `"individual"` while preserving `"Idle"` lock-screen settings and resolving symlinks when verifying sync state), clears the `WallpaperAgent` cache, and restarts `WallpaperAgent` once per batch. On Space switches, or if a future macOS update changes the plist schema, it automatically catches up or falls back via `NSWorkspace.setDesktopImageURL`.
+3. **Caching** (`SourceStore`) copies the selected source wallpaper and stores rendered outputs under `~/Library/Application Support/Maskerade/Rendered/` keyed by `<sha256>_<w>x<h>_s<scale>_b<bar>_r16.3.<ext>`, where `<sha256>` is a 16-character SHA-256 prefix of the source image. This busts macOS's wallpaper URL cache automatically whenever anything changes.
+4. **Hybrid multi-Space application** (`IndexPlistStore` + `WallpaperApplier`) backs up `~/Library/Application Support/com.apple.wallpaper/Store/Index.plist` once (`~/Library/Application Support/Maskerade/Backups/Index.plist.bak`, with compatibility for legacy `Index.plist.maskerade.bak`), atomically updates `Displays[uuid]` and every `Spaces[*].Displays[uuid]` for all connected displays (converting `"linked"` entries to `"individual"` while preserving `"Idle"` lock-screen settings and resolving symlinks when verifying sync state), clears the `WallpaperAgent` cache, and restarts `WallpaperAgent` once per batch. On Space switches, or if a future macOS update changes the plist schema, it automatically catches up or falls back via `NSWorkspace.setDesktopImageURL`.
 
 > [!NOTE]
 > Maskerade runs non-sandboxed so it can update macOS's multi-Space wallpaper store (`Index.plist`). Clearing `WallpaperAgent`'s cache may trigger a one-time macOS permission prompt; even if declined, unique cache-busted filenames keep updates working cleanly.
+
+---
+
+## Uninstall & Restore Original Wallpapers
+
+1. Disable **Launch at Login** in Maskerade and quit the app.
+2. Remove `/Applications/Maskerade.app` (or run `make uninstall`).
+3. To revert your displays and Spaces to your pre-Maskerade wallpaper store backup, copy the backup back into place and restart `WallpaperAgent`:
+
+```sh
+# Primary backup location (use the legacy path below if upgrading from an older local build)
+cp "$HOME/Library/Application Support/Maskerade/Backups/Index.plist.bak" \
+   "$HOME/Library/Application Support/com.apple.wallpaper/Store/Index.plist"
+# Legacy backup fallback:
+# cp "$HOME/Library/Application Support/com.apple.wallpaper/Store/Index.plist.maskerade.bak" \
+#    "$HOME/Library/Application Support/com.apple.wallpaper/Store/Index.plist"
+
+killall WallpaperAgent
+```
+
+4. Remove Maskerade's support files and preferences:
+
+```sh
+rm -rf "$HOME/Library/Application Support/Maskerade"
+rm -f "$HOME/Library/Preferences/dev.tsndr.maskerade.plist"
+```
+
+---
+
+## Troubleshooting
+
+- **One-time macOS permission prompt:** Clearing `WallpaperAgent`'s cache may prompt macOS for permission to access another app's container. You can allow it for faster cache cleanup, or decline it: unique cache-busted filenames keep wallpaper updates working either way.
+- **Yellow upscale indicator:** A yellow warning triangle next to a display means the selected source image is smaller than that screen's native pixel resolution and had to be upscaled. Choose a higher-resolution source image for sharper output.
+- **Orange "Active Space fallback" banner:** If macOS prevents direct updates to `Index.plist` or changes its schema, Maskerade falls back to `NSWorkspace.setDesktopImageURL` for the currently active Space and automatically catches up as you switch Spaces.
+- **Launch at Login not activating:** Make sure Maskerade is installed in and launched from `/Applications/Maskerade.app` rather than a mounted DMG volume, then check **System Settings > General > Login Items & Extensions** to approve Maskerade if macOS requests confirmation.
+- **Gatekeeper warning on local builds:** Official GitHub Release DMGs are Developer ID signed and notarized. Local `make install` or `make package` builds use ad-hoc signing (`-`), so macOS Gatekeeper may ask you to approve the app in **System Settings > Privacy & Security** (or clear quarantine attributes) on first launch.
 
 ---
 
@@ -119,13 +176,18 @@ open Maskerade.xcodeproj
 
 ```text
 .
+├── CHANGELOG.md
+├── LICENSE
 ├── Makefile
 ├── project.yml
+├── docs/                         # Release documentation and README visual assets
 ├── Resources/
 │   ├── AppIcon.icon/             # Layered macOS 26+ Liquid Glass icon bundle
 │   ├── Assets.xcassets/
 │   ├── Info.plist
 │   └── Maskerade.entitlements
+├── scripts/                      # Release build, notarization, cask rendering & contract tests
+├── site/                         # Static marketing website and preview tests
 ├── Sources/
 │   ├── App/                      # MaskeradeApp, WallpaperCoordinator
 │   ├── Display/                  # DisplayProfile, DisplayInspector, DisplayMonitor
@@ -135,3 +197,9 @@ open Maskerade.xcodeproj
 │   └── Wallpaper/                # SourceStore, IndexPlistStore, WallpaperApplier
 └── Tests/                        # Unit tests for rendering, geometry, plist & store
 ```
+
+---
+
+## License
+
+Maskerade is released under the [MIT License](LICENSE).

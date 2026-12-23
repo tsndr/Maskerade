@@ -3,6 +3,7 @@ import Foundation
 
 struct DisplayProfile: Identifiable, Hashable, Sendable {
     static let defaultCornerRadiusPoints: CGFloat = 16.3
+    static let maxMenuBarHeightPoints: CGFloat = 120
 
     let displayID: CGDirectDisplayID
     let uuid: String
@@ -11,8 +12,42 @@ struct DisplayProfile: Identifiable, Hashable, Sendable {
     let pixelHeight: Int
     let backingScaleFactor: CGFloat
     let menuBarHeightPx: Int
+    let isBuiltIn: Bool
+
+    init(
+        displayID: CGDirectDisplayID,
+        uuid: String,
+        localizedName: String,
+        pixelWidth: Int,
+        pixelHeight: Int,
+        backingScaleFactor: CGFloat,
+        menuBarHeightPx: Int,
+        isBuiltIn: Bool = false
+    ) {
+        self.displayID = displayID
+        self.uuid = uuid
+        self.localizedName = localizedName
+        self.pixelWidth = pixelWidth
+        self.pixelHeight = pixelHeight
+        self.backingScaleFactor = backingScaleFactor
+        self.menuBarHeightPx = menuBarHeightPx
+        self.isBuiltIn = isBuiltIn
+    }
 
     var id: String { uuid }
+
+    func withMenuBarHeightPx(_ heightPx: Int) -> DisplayProfile {
+        DisplayProfile(
+            displayID: displayID,
+            uuid: uuid,
+            localizedName: localizedName,
+            pixelWidth: pixelWidth,
+            pixelHeight: pixelHeight,
+            backingScaleFactor: backingScaleFactor,
+            menuBarHeightPx: max(0, heightPx),
+            isBuiltIn: isBuiltIn
+        )
+    }
 
     var resolutionSummary: String {
         "\(pixelWidth)×\(pixelHeight)"
@@ -45,7 +80,9 @@ struct DisplayProfile: Identifiable, Hashable, Sendable {
 
         let matchingMenuBarHeight = menuBarWindowBounds
             .filter { bounds in
-                abs(bounds.origin.x - frame.origin.x) <= tolerance
+                bounds.size.height > 0
+                    && bounds.size.height <= Self.maxMenuBarHeightPoints
+                    && abs(bounds.origin.x - frame.origin.x) <= tolerance
                     && abs(bounds.origin.y - screenTop) <= tolerance
                     && abs(bounds.size.width - frame.size.width) <= tolerance
             }

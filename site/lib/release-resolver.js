@@ -1,7 +1,11 @@
 export const REPO_OWNER = "tsndr";
 export const REPO_NAME = "Maskerade";
 export const RELEASES_FALLBACK_URL = `https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/latest`;
+export const RELEASES_LIST_URL = `https://github.com/${REPO_OWNER}/${REPO_NAME}/releases`;
 export const RELEASES_API_URL = `https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/releases/latest`;
+export const RELEASE_CACHE_KEY = "maskerade-latest-release-v1";
+export const RELEASE_CACHE_TTL_MS = 10 * 60 * 1000;
+export const RELEASE_FETCH_TIMEOUT_MS = 6000;
 
 const TRUSTED_OWNER_LOWER = REPO_OWNER.toLowerCase();
 const TRUSTED_REPO_LOWER = REPO_NAME.toLowerCase();
@@ -199,4 +203,89 @@ export function formatBytes(bytes) {
     return `${Math.round(value)} B`;
   }
   return `${value.toFixed(1)} ${BYTE_UNITS[unitIndex]}`;
+}
+
+export function readCachedRelease(storage, now = Date.now(), ttlMs = RELEASE_CACHE_TTL_MS) {
+  if (!storage || typeof storage.getItem !== "function") {
+    return null;
+  }
+  let raw;
+  try {
+    raw = storage.getItem(RELEASE_CACHE_KEY);
+  } catch {
+    return null;
+  }
+  if (!raw) {
+    return null;
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (
+    !parsed ||
+    typeof parsed !== "object" ||
+    typeof parsed.fetchedAt !== "number" ||
+    !Number.isFinite(parsed.fetchedAt) ||
+    now < parsed.fetchedAt ||
+    now - parsed.fetchedAt >= ttlMs
+  ) {
+    return null;
+  }
+  const release = resolveLatestRelease(parsed.payload);
+  return release.version ? release : null;
+}
+
+export function writeCachedRelease(storage, payload, now = Date.now()) {
+  if (!storage || typeof storage.setItem !== "function") {
+    return false;
+  }
+  try {
+    storage.setItem(
+      RELEASE_CACHE_KEY,
+      JSON.stringify({
+        fetchedAt: now,
+        payload,
+      }),
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function formatReleasePresentation(release) {
+  const version = release && release.version ? release.version : null;
+  const isDirectDownload = Boolean(release && release.isDirectDownload);
+  const formattedSize = release ? formatBytes(release.sizeBytes) : null;
+
+  const metaParts = [];
+  if (version) {
+    metaParts.push(version);
+  }
+  if (isDirectDownload) {
+    if (formattedSize) {
+      metaParts.push(formattedSize);
+    }
+    metaParts.push("Universal DMG", "macOS 26.0+");
+  } else {
+    metaParts.push("GitHub Releases", "macOS 26.0+");
+  }
+
+  const hasSpecificReleaseUrl = Boolean(
+    version &&
+      release &&
+      release.releaseUrl &&
+      release.releaseUrl !== RELEASES_FALLBACK_URL &&
+      isTrustedDownloadUrl(release.releaseUrl),
+  );
+
+  return {
+    installButtonLabel: isDirectDownload ? "Download DMG" : "View on GitHub Releases",
+    metaText: metaParts.join(" · "),
+    notesUrl: hasSpecificReleaseUrl ? release.releaseUrl : RELEASES_LIST_URL,
+    notesLabel: hasSpecificReleaseUrl ? "Release notes" : "All releases",
+  };
 }

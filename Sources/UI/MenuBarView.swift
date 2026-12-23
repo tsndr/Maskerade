@@ -25,6 +25,17 @@ struct MenuBarView: View {
         }
         .padding(14)
         .frame(width: 288)
+        .background(MenuBarWindowCenteringView().frame(width: 0, height: 0).allowsHitTesting(false))
+        .onAppear {
+            coordinator.refreshPopoverState()
+        }
+    }
+
+    private var previewPickerAccessibilityLabel: String {
+        if let fileName = coordinator.sourceWallpaper?.originalFileName {
+            return "Change wallpaper, currently \(fileName)"
+        }
+        return "Choose wallpaper image"
     }
 
     private var sourceWallpaperSection: some View {
@@ -42,6 +53,7 @@ struct MenuBarView: View {
                         Image(systemName: "photo.badge.plus")
                             .font(.title2)
                             .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
                         Text("Drop an image or choose a file")
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -63,6 +75,8 @@ struct MenuBarView: View {
             .onTapGesture {
                 openWallpaperPicker()
             }
+            .accessibilityAddTraits(.isButton)
+            .accessibilityLabel(previewPickerAccessibilityLabel)
             .dropDestination(for: URL.self) { items, _ in
                 handleDrop(urls: items)
             } isTargeted: { targeted in
@@ -114,10 +128,11 @@ struct MenuBarView: View {
 
     private func displayRow(_ display: DisplayProfile) -> some View {
         HStack(spacing: 8) {
-            Image(systemName: displayIconName(for: display))
+            Image(systemName: display.isBuiltIn ? "laptopcomputer" : "display")
                 .font(.body)
                 .foregroundStyle(.secondary)
                 .frame(width: 18)
+                .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 1) {
                 Text(display.localizedName)
@@ -143,20 +158,24 @@ struct MenuBarView: View {
         case .rendering:
             ProgressView()
                 .controlSize(.small)
+                .accessibilityLabel("Updating wallpaper")
         case let .applied(wasUpscaled):
             if wasUpscaled {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .foregroundStyle(.yellow)
                     .help("Source image was smaller than this display and was upscaled.")
+                    .accessibilityLabel("Wallpaper applied, upscaled from smaller source image")
             } else {
                 Image(systemName: "checkmark.circle.fill")
                     .foregroundStyle(.green)
                     .help("Masked wallpaper applied.")
+                    .accessibilityLabel("Masked wallpaper applied")
             }
         case let .failed(reason):
             Image(systemName: "xmark.circle.fill")
                 .foregroundStyle(.red)
                 .help(reason)
+                .accessibilityLabel("Failed: \(reason)")
         }
     }
 
@@ -166,6 +185,7 @@ struct MenuBarView: View {
                 .foregroundStyle(coordinator.isFallbackMode ? .orange : .red)
                 .font(.caption)
                 .padding(.top, 1)
+                .accessibilityHidden(true)
             Text(message)
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -233,14 +253,6 @@ struct MenuBarView: View {
         }
     }
 
-    private func displayIconName(for display: DisplayProfile) -> String {
-        let lower = display.localizedName.lowercased()
-        if lower.contains("built-in") || lower.contains("macbook") {
-            return "laptopcomputer"
-        }
-        return "display"
-    }
-
     private func handleDrop(urls: [URL]) -> Bool {
         guard let fileURL = urls.first(where: { url in
             guard url.isFileURL,
@@ -250,6 +262,7 @@ struct MenuBarView: View {
             }
             return type.conforms(to: .image)
         }) else {
+            coordinator.reportDropError("Unsupported file. Drop a PNG, JPEG, HEIC, or other supported image.")
             return false
         }
 
@@ -258,6 +271,8 @@ struct MenuBarView: View {
     }
 }
 
+#if DEBUG
 #Preview {
     MenuBarView(coordinator: .makePreview(previewImage: nil))
 }
+#endif

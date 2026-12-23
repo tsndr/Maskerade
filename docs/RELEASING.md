@@ -1,6 +1,10 @@
 # Releasing Maskerade
 
-This guide covers configuring signing secrets, cutting releases, and maintaining the official Homebrew Cask.
+This guide covers runner prerequisites, configuring signing secrets, cutting releases, and maintaining the official Homebrew Cask.
+
+## Prerequisites
+
+- **Self-hosted runner:** `.github/workflows/release.yml` requires an online GitHub Actions runner with the labels `[self-hosted, macOS, ARM64]`, Xcode 26.0+, Homebrew, `xcodegen`, and `gh`.
 
 ## 1. One-Time GitHub Secrets Setup
 
@@ -34,17 +38,22 @@ base64 -i AuthKey_XXXXXXXXXX.p8 | tr -d '\n' | pbcopy
 security find-identity -v -p codesigning
 ```
 
-Delete the temporary `.p12` file from disk once saved to GitHub Secrets.
+Delete both the temporary `DeveloperIDApplication.p12` certificate export and the temporary `AuthKey_<KEY_ID>.p8` private key from disk once saved to GitHub Secrets.
 
 ## 2. Cutting a Release
 
+### Before tagging
+
+1. Update `CHANGELOG.md` and review release notes for the version being cut (for example, `v1.0.0`).
+2. Commit those updates on `main` and confirm the `[self-hosted, macOS, ARM64]` runner is online.
+
 ### Standard tag release
 
-Create and push an annotated `vX.Y.Z` tag to the `github` remote (the tag is the single source of truth for the release version and is stamped into `Info.plist` at build time):
+Create and push an annotated `vX.Y.Z` tag to the `origin` remote (the tag is stamped into `Info.plist` at build time; `project.yml` keeps a static `0.0.0` placeholder for local dev builds):
 
 ```sh
-git tag -a v1.1.0 -m "Release v1.1.0"
-git push github v1.1.0
+git tag -a v1.0.0 -m "Release v1.0.0"
+git push origin v1.0.0
 ```
 
 The `Release` workflow (`.github/workflows/release.yml`) automatically:
@@ -61,7 +70,7 @@ The `Release` workflow (`.github/workflows/release.yml`) automatically:
 To test the build and packaging pipeline without publishing a GitHub Release or bumping Homebrew:
 
 1. Open **Actions > Release > Run workflow** (or run `gh workflow run release.yml -f dry_run=true`).
-2. Optionally enter a `version` (defaults to `MARKETING_VERSION` in `project.yml`).
+2. Optionally enter a `version` (defaults to `0.0.0` for dry runs; required when `dry_run` is `false`).
 3. Leave `dry_run` checked (`true`).
 
 If signing secrets are configured, the dry run tests full Developer ID signing and notarization. If `APPLE_CERTIFICATE_BASE64` is not set yet, the dry run falls back to ad-hoc signing (`--allow-adhoc --skip-notarize`) so packaging and cask rendering can still be verified end-to-end.
@@ -85,12 +94,12 @@ brew tap --force homebrew/cask
 cp maskerade.rb "$(brew --repository homebrew/cask)/Casks/m/maskerade.rb"
 ```
 
-3. Run strict Homebrew audit, style checks, and a local install test:
+3. Run strict Homebrew audit, style checks, and a local install test. On Homebrew 4+, set `HOMEBREW_NO_INSTALL_FROM_API=1` so Homebrew loads your local cask file instead of the JSON API:
 
 ```sh
-brew audit --cask --new --strict maskerade
-brew style --fix maskerade
-brew install --cask maskerade
+HOMEBREW_NO_INSTALL_FROM_API=1 brew audit --cask --new --strict maskerade
+HOMEBREW_NO_INSTALL_FROM_API=1 brew style --fix maskerade
+HOMEBREW_NO_INSTALL_FROM_API=1 brew install --cask maskerade
 ```
 
 4. Commit `Casks/m/maskerade.rb` on a branch in your fork of `Homebrew/homebrew-cask` and open a pull request.

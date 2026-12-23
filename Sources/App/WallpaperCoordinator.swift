@@ -15,6 +15,20 @@ enum DisplaySyncState: Equatable, Sendable {
 @MainActor
 final class WallpaperCoordinator {
     static let hideMenuBarIconKey = "hideMenuBarIcon"
+    static let upscaledFlagsKey = "renderedUpscaledFlags"
+
+    private struct DisplayGeometryKey: Hashable {
+        let uuid: String
+        let pixelWidth: Int
+        let pixelHeight: Int
+        let backingScaleFactor: CGFloat
+    }
+
+    private struct NormalizedDisplays {
+        let uiDisplays: [DisplayProfile]
+        let reconcilableDisplays: [DisplayProfile]
+        let skippedCount: Int
+    }
 
     private(set) var sourceWallpaper: SourceWallpaper?
     private(set) var previewImage: NSImage?
@@ -24,6 +38,8 @@ final class WallpaperCoordinator {
     private(set) var statusMessage: String?
     private(set) var isFallbackMode: Bool = false
     private(set) var launchAtLogin: Bool = false
+    private(set) var requiresLoginItemApproval: Bool = false
+    private(set) var hasBackup: Bool = false
     var hideMenuBarIcon: Bool {
         didSet {
             userDefaults.set(hideMenuBarIcon, forKey: Self.hideMenuBarIconKey)
@@ -35,25 +51,39 @@ final class WallpaperCoordinator {
         set { hideMenuBarIcon = !newValue }
     }
 
+    var appVersionString: String {
+        if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+           !version.isEmpty
+        {
+            return "v\(version)"
+        }
+        return "v1.0.0"
+    }
+
     private let sourceStore: SourceStore
-    private let renderer: WallpaperRenderer
-    private let applier: WallpaperApplier
-    private let displayInspector: DisplayInspector
-    private let loginItemManager: LoginItemManager
+    private let renderer: any WallpaperRendering
+    private let applier: any WallpaperApplying
+    private let displayInspector: any DisplayInspecting
+    private let loginItemManager: any LoginItemManaging
     private let userDefaults: UserDefaults
     private var displayMonitor: DisplayMonitor?
 
     private var syncGeneration: Int = 0
     private var activeSyncTask: Task<Void, Never>?
+    private var selectSourceTask: Task<Void, Never>?
+    private var previewTask: Task<Void, Never>?
+    private var pruneTask: Task<Void, Never>?
+    private var isOpeningPanel: Bool = false
     private var activeOpenPanel: NSOpenPanel?
     private var hasStarted: Bool = false
+    private var cachedMenuBarHeights: [DisplayGeometryKey: Int] = [:]
 
     init(
         sourceStore: SourceStore = SourceStore(),
-        renderer: WallpaperRenderer = WallpaperRenderer(),
-        applier: WallpaperApplier = WallpaperApplier(),
-        displayInspector: DisplayInspector = DisplayInspector(),
-        loginItemManager: LoginItemManager = LoginItemManager(),
+        renderer: any WallpaperRendering = WallpaperRenderer(),
+        applier: any WallpaperApplying = WallpaperApplier(),
+        displayInspector: any DisplayInspecting = DisplayInspector(),
+        loginItemManager: any LoginItemManaging = LoginItemManager(),
         userDefaults: UserDefaults = .standard
     ) {
         self.sourceStore = sourceStore
@@ -63,8 +93,10 @@ final class WallpaperCoordinator {
         self.loginItemManager = loginItemManager
         self.userDefaults = userDefaults
         self.hideMenuBarIcon = userDefaults.object(forKey: Self.hideMenuBarIconKey) as? Bool ?? false
+        self.hasBackup = applier.hasBackup
     }
 
+    #if DEBUG
     static func makePreview(
         previewImage: NSImage?,
         fileName: String = "twilight-waves.jpg",
@@ -76,7 +108,8 @@ final class WallpaperCoordinator {
                 pixelWidth: 3456,
                 pixelHeight: 2234,
                 backingScaleFactor: 2.0,
-                menuBarHeightPx: 74
+                menuBarHeightPx: 74,
+                isBuiltIn: true
             ),
             DisplayProfile(
                 displayID: 2,
@@ -85,7 +118,8 @@ final class WallpaperCoordinator {
                 pixelWidth: 5120,
                 pixelHeight: 2880,
                 backingScaleFactor: 2.0,
-                menuBarHeightPx: 50
+                menuBarHeightPx: 50,
+                isBuiltIn: false
             ),
         ]
     ) -> WallpaperCoordinator {
@@ -104,18 +138,22 @@ final class WallpaperCoordinator {
         coordinator.previewImage = previewImage
         coordinator.displays = displays
         coordinator.displayStates = Dictionary(
-            uniqueKeysWithValues: displays.map { ($0.uuid, .applied(wasUpscaled: false)) }
+            displays.map { ($0.uuid, .applied(wasUpscaled: false)) },
+            uniquingKeysWith: { first, _ in first }
         )
         coordinator.launchAtLogin = true
         return coordinator
     }
+    #endif
 
     func start() {
         guard !hasStarted else { return }
         hasStarted = true
 
         launchAtLogin = loginItemManager.isEnabled
-        displays = displayInspector.connectedDisplays()
+        requiresLoginItemApproval = loginItemManager.requiresApproval
+        hasBackup = applier.hasBackup
+        displays = normalizeDisplays(displayInspector.connectedDisplays()).uiDisplays
         sourceWallpaper = sourceStore.loadCurrentSource()
 
         if let source = sourceWallpaper {
@@ -124,7 +162,7 @@ final class WallpaperCoordinator {
 
         let monitor = DisplayMonitor(
             onDisplaysChanged: { [weak self] in
-                await self?.reconcile(force: false)
+                self?.scheduleReconcile(force: false)
             },
             onActiveSpaceChanged: { [weak self] in
                 self?.catchUpActiveSpace()
@@ -141,14 +179,117 @@ final class WallpaperCoordinator {
     func stop() {
         activeSyncTask?.cancel()
         activeSyncTask = nil
+        selectSourceTask?.cancel()
+        selectSourceTask = nil
+        previewTask?.cancel()
+        previewTask = nil
+        pruneTask?.cancel()
+        pruneTask = nil
         displayMonitor?.stop()
         displayMonitor = nil
+        hasStarted = false
+        isSyncing = false
     }
 
     func handleAppReopen() {
         if hideMenuBarIcon {
             hideMenuBarIcon = false
         }
+    }
+
+    func refreshPopoverState() {
+        launchAtLogin = loginItemManager.isEnabled
+        requiresLoginItemApproval = loginItemManager.requiresApproval
+        hasBackup = applier.hasBackup
+        displays = normalizeDisplays(displayInspector.connectedDisplays()).uiDisplays
+    }
+
+    func restoreOriginalWallpapers() async {
+        syncGeneration += 1
+        activeSyncTask?.cancel()
+        activeSyncTask = nil
+        selectSourceTask?.cancel()
+        selectSourceTask = nil
+        previewTask?.cancel()
+        previewTask = nil
+        pruneTask?.cancel()
+        pruneTask = nil
+
+        isSyncing = true
+        statusMessage = nil
+        defer { isSyncing = false }
+
+        var restoreError: Error?
+        if applier.hasBackup {
+            do {
+                try await applier.restoreBackup()
+            } catch {
+                restoreError = error
+            }
+        }
+
+        do {
+            try sourceStore.clearSource()
+        } catch {
+            if restoreError == nil {
+                restoreError = error
+            }
+        }
+
+        sourceWallpaper = nil
+        previewImage = nil
+        displayStates = Dictionary(
+            displays.map { ($0.uuid, .idle) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        isFallbackMode = false
+        saveUpscaledFlags([:])
+        hasBackup = applier.hasBackup
+
+        if let restoreError {
+            statusMessage = "Could not restore original wallpapers: \(restoreError.localizedDescription)"
+        }
+    }
+
+    func clearWallpaper() {
+        syncGeneration += 1
+        activeSyncTask?.cancel()
+        activeSyncTask = nil
+        selectSourceTask?.cancel()
+        selectSourceTask = nil
+        previewTask?.cancel()
+        previewTask = nil
+        pruneTask?.cancel()
+        pruneTask = nil
+        isSyncing = false
+
+        do {
+            try sourceStore.clearSource()
+            statusMessage = nil
+        } catch {
+            statusMessage = "Could not clear wallpaper: \(error.localizedDescription)"
+        }
+
+        sourceWallpaper = nil
+        previewImage = nil
+        isFallbackMode = false
+        displayStates = Dictionary(
+            displays.map { ($0.uuid, .idle) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        saveUpscaledFlags([:])
+    }
+
+    func dismissStatusMessage() {
+        statusMessage = nil
+    }
+
+    func openLoginItemsSettings() {
+        loginItemManager.openSystemSettings()
+    }
+
+    func reportDropError(_ message: String) {
+        statusMessage = message
     }
 
     func chooseSourceWallpaper(dismissPopover: () -> Void = {}) {
@@ -160,8 +301,9 @@ final class WallpaperCoordinator {
             return
         }
 
-        // Promote to a regular foreground app synchronously while handling the user's click,
-        // before dismissing the MenuBarExtra popover, so macOS honors foreground activation.
+        guard !isOpeningPanel else { return }
+        isOpeningPanel = true
+
         let previousPolicy = NSApp.activationPolicy()
         if previousPolicy != .regular {
             NSApp.setActivationPolicy(.regular)
@@ -170,13 +312,16 @@ final class WallpaperCoordinator {
         dismissPopover()
 
         Task { @MainActor [weak self] in
-            await Task.yield()
-            guard let self else {
+            defer {
+                self?.isOpeningPanel = false
+                self?.activeOpenPanel = nil
                 if previousPolicy != .regular {
                     NSApp.setActivationPolicy(previousPolicy)
                 }
-                return
             }
+
+            await Task.yield()
+            guard let self else { return }
 
             let panel = NSOpenPanel()
             panel.title = "Choose Wallpaper"
@@ -194,15 +339,7 @@ final class WallpaperCoordinator {
             }
 
             self.activeOpenPanel = panel
-            defer {
-                self.activeOpenPanel = nil
-                if previousPolicy != .regular {
-                    NSApp.setActivationPolicy(previousPolicy)
-                }
-            }
 
-            // Bring the panel above all windows immediately after begin() starts and once more
-            // after macOS finishes connecting the panel window.
             let focusTask = Task { @MainActor in
                 await Task.yield()
                 guard !Task.isCancelled else { return }
@@ -229,15 +366,26 @@ final class WallpaperCoordinator {
     }
 
     func selectSource(url: URL) {
+        selectSourceTask?.cancel()
+        activeSyncTask?.cancel()
+        activeSyncTask = nil
+
         let store = sourceStore
         isSyncing = true
         statusMessage = nil
 
-        Task { @MainActor [weak self] in
+        selectSourceTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            let result: Result<SourceWallpaper, Error> = await Task.detached(priority: .userInitiated) {
+            let copyTask = Task.detached(priority: .userInitiated) {
                 Result { try store.saveSource(from: url) }
-            }.value
+            }
+            let result = await withTaskCancellationHandler {
+                await copyTask.value
+            } onCancel: {
+                copyTask.cancel()
+            }
+
+            guard !Task.isCancelled else { return }
 
             switch result {
             case let .success(saved):
@@ -253,6 +401,8 @@ final class WallpaperCoordinator {
 
     func refreshNow() {
         launchAtLogin = loginItemManager.isEnabled
+        requiresLoginItemApproval = loginItemManager.requiresApproval
+        hasBackup = applier.hasBackup
         scheduleReconcile(force: true)
     }
 
@@ -260,8 +410,15 @@ final class WallpaperCoordinator {
         do {
             try loginItemManager.setEnabled(enabled)
             launchAtLogin = loginItemManager.isEnabled
+            requiresLoginItemApproval = loginItemManager.requiresApproval
+            if enabled && requiresLoginItemApproval {
+                statusMessage = "Approve Maskerade in System Settings > Login Items to finish enabling Launch at Login."
+            } else if statusMessage?.contains("Login Items") == true || statusMessage?.contains("Launch at Login") == true {
+                statusMessage = nil
+            }
         } catch {
             launchAtLogin = loginItemManager.isEnabled
+            requiresLoginItemApproval = loginItemManager.requiresApproval
             statusMessage = "Launch at Login failed: \(error.localizedDescription)"
         }
     }
@@ -277,26 +434,55 @@ final class WallpaperCoordinator {
         syncGeneration += 1
         let generation = syncGeneration
 
-        let currentDisplays = displayInspector.connectedDisplays()
-        displays = currentDisplays
+        let previousStates = displayStates
+        var renderingUUIDs: Set<String> = []
+        var didCommitFinalStates = false
+
+        defer {
+            if generation == syncGeneration {
+                isSyncing = false
+                if !didCommitFinalStates {
+                    for uuid in renderingUUIDs where displayStates[uuid] == .rendering {
+                        displayStates[uuid] = previousStates[uuid] ?? .idle
+                    }
+                }
+            }
+        }
+
+        guard !Task.isCancelled else { return }
+
+        let normalized = normalizeDisplays(displayInspector.connectedDisplays())
+        displays = normalized.uiDisplays
 
         guard let source = sourceWallpaper else {
-            displayStates = Dictionary(uniqueKeysWithValues: currentDisplays.map { ($0.uuid, .idle) })
-            isSyncing = false
+            displayStates = Dictionary(
+                normalized.uiDisplays.map { ($0.uuid, .idle) },
+                uniquingKeysWith: { first, _ in first }
+            )
+            didCommitFinalStates = true
             return
         }
 
-        guard !currentDisplays.isEmpty else {
+        guard !normalized.uiDisplays.isEmpty else {
             displayStates = [:]
-            isSyncing = false
+            didCommitFinalStates = true
             return
         }
 
-        let previousStates = displayStates
-        var displaysNeedingRender: [(DisplayProfile, URL)] = []
+        guard !normalized.reconcilableDisplays.isEmpty else {
+            displayStates = Dictionary(
+                normalized.uiDisplays.map { ($0.uuid, previousStates[$0.uuid] ?? .idle) },
+                uniquingKeysWith: { first, _ in first }
+            )
+            didCommitFinalStates = true
+            return
+        }
+
+        var displaysNeedingRenderByURL: [URL: [DisplayProfile]] = [:]
+        var uniqueRenderJobs: [(display: DisplayProfile, targetURL: URL)] = []
         var cachedAssignments: [String: URL] = [:]
 
-        for display in currentDisplays {
+        for display in normalized.reconcilableDisplays {
             let targetURL = sourceStore.renderedURL(
                 for: source,
                 display: display,
@@ -305,117 +491,194 @@ final class WallpaperCoordinator {
             if !force, FileManager.default.fileExists(atPath: targetURL.path) {
                 cachedAssignments[display.uuid] = targetURL
             } else {
-                displaysNeedingRender.append((display, targetURL))
+                if displaysNeedingRenderByURL[targetURL] == nil {
+                    uniqueRenderJobs.append((display, targetURL))
+                }
+                displaysNeedingRenderByURL[targetURL, default: []].append(display)
             }
         }
 
-        let didRenderAny = !displaysNeedingRender.isEmpty
+        let didRenderAny = !uniqueRenderJobs.isEmpty
         if didRenderAny || force {
             isSyncing = true
             statusMessage = nil
-            for (display, _) in displaysNeedingRender {
-                displayStates[display.uuid] = .rendering
+            for group in displaysNeedingRenderByURL.values {
+                for display in group {
+                    displayStates[display.uuid] = .rendering
+                    renderingUUIDs.insert(display.uuid)
+                }
             }
         }
 
         let store = sourceStore
         let renderer = self.renderer
-        let renderOutcomes: [(DisplayProfile, Result<(URL, Bool), Error>)]
+        let renderOutcomes: [URL: Result<(URL, Bool), Error>]
         if didRenderAny {
-            let targets = displaysNeedingRender
-            renderOutcomes = await Task.detached(priority: .userInitiated) {
+            let jobs = uniqueRenderJobs
+            let renderTask = Task.detached(priority: .userInitiated) {
                 await withTaskGroup(
-                    of: (DisplayProfile, Result<(URL, Bool), Error>).self,
-                    returning: [(DisplayProfile, Result<(URL, Bool), Error>)].self
+                    of: (URL, Result<(URL, Bool), Error>).self,
+                    returning: [URL: Result<(URL, Bool), Error>].self
                 ) { group in
-                    for (display, targetURL) in targets {
-                        group.addTask {
-                            do {
-                                let rendered = try renderer.render(
-                                    sourceURL: source.storedURL,
-                                    for: display,
-                                    to: targetURL
-                                )
-                                return (display, .success((rendered.outputURL, rendered.wasUpscaled)))
-                            } catch {
-                                return (display, .failure(error))
+                    let maxConcurrent = 2
+                    var iterator = jobs.makeIterator()
+
+                    for _ in 0..<min(maxConcurrent, jobs.count) {
+                        if let job = iterator.next() {
+                            group.addTask {
+                                if Task.isCancelled {
+                                    return (job.targetURL, .failure(CancellationError()))
+                                }
+                                do {
+                                    let rendered = try renderer.render(
+                                        sourceURL: source.storedURL,
+                                        for: job.display,
+                                        to: job.targetURL
+                                    )
+                                    return (job.targetURL, .success((rendered.outputURL, rendered.wasUpscaled)))
+                                } catch {
+                                    return (job.targetURL, .failure(error))
+                                }
                             }
                         }
                     }
 
-                    var collected: [(DisplayProfile, Result<(URL, Bool), Error>)] = []
-                    for await outcome in group {
-                        collected.append(outcome)
+                    var collected: [URL: Result<(URL, Bool), Error>] = [:]
+                    while let (targetURL, outcome) = await group.next() {
+                        collected[targetURL] = outcome
+                        if !Task.isCancelled, let nextJob = iterator.next() {
+                            group.addTask {
+                                if Task.isCancelled {
+                                    return (nextJob.targetURL, .failure(CancellationError()))
+                                }
+                                do {
+                                    let rendered = try renderer.render(
+                                        sourceURL: source.storedURL,
+                                        for: nextJob.display,
+                                        to: nextJob.targetURL
+                                    )
+                                    return (nextJob.targetURL, .success((rendered.outputURL, rendered.wasUpscaled)))
+                                } catch {
+                                    return (nextJob.targetURL, .failure(error))
+                                }
+                            }
+                        }
                     }
                     return collected
                 }
-            }.value
+            }
+            renderOutcomes = await withTaskCancellationHandler {
+                await renderTask.value
+            } onCancel: {
+                renderTask.cancel()
+            }
         } else {
-            renderOutcomes = []
+            renderOutcomes = [:]
         }
 
         guard generation == syncGeneration, !Task.isCancelled else { return }
 
+        var upscaledFlags = loadUpscaledFlags()
+        var upscaledFlagsChanged = false
         var assignments: [String: URL] = cachedAssignments
-        var updatedStates: [String: DisplaySyncState] = [:]
+        var updatedStates: [String: DisplaySyncState] = Dictionary(
+            normalized.uiDisplays.map { ($0.uuid, previousStates[$0.uuid] ?? .idle) },
+            uniquingKeysWith: { first, _ in first }
+        )
         var firstError: String?
 
-        for display in currentDisplays where cachedAssignments[display.uuid] != nil {
-            if case let .applied(wasUpscaled) = previousStates[display.uuid] {
-                updatedStates[display.uuid] = .applied(wasUpscaled: wasUpscaled)
+        for (uuid, targetURL) in cachedAssignments {
+            let wasUpscaled: Bool
+            if let persisted = upscaledFlags[targetURL.lastPathComponent] {
+                wasUpscaled = persisted
+            } else if case let .applied(previousFlag) = previousStates[uuid] {
+                wasUpscaled = previousFlag
             } else {
-                updatedStates[display.uuid] = .applied(wasUpscaled: false)
+                wasUpscaled = false
             }
+            updatedStates[uuid] = .applied(wasUpscaled: wasUpscaled)
         }
 
-        for (display, outcome) in renderOutcomes {
+        for (targetURL, groupDisplays) in displaysNeedingRenderByURL {
+            guard let outcome = renderOutcomes[targetURL] else { continue }
             switch outcome {
             case let .success((url, wasUpscaled)):
-                assignments[display.uuid] = url
-                updatedStates[display.uuid] = .applied(wasUpscaled: wasUpscaled)
+                upscaledFlags[url.lastPathComponent] = wasUpscaled
+                upscaledFlagsChanged = true
+                for display in groupDisplays {
+                    assignments[display.uuid] = url
+                    updatedStates[display.uuid] = .applied(wasUpscaled: wasUpscaled)
+                }
             case let .failure(error):
-                updatedStates[display.uuid] = .failed(error.localizedDescription)
+                for display in groupDisplays {
+                    updatedStates[display.uuid] = .failed(error.localizedDescription)
+                }
                 if firstError == nil {
                     firstError = error.localizedDescription
                 }
             }
         }
 
-        displayStates = updatedStates
+        if upscaledFlagsChanged {
+            saveUpscaledFlags(upscaledFlags)
+        }
 
         if !assignments.isEmpty {
             let applyMode = await applier.applyAllSpaces(assignments: assignments, force: force)
             guard generation == syncGeneration, !Task.isCancelled else { return }
 
+            hasBackup = applier.hasBackup
+
             switch applyMode {
             case .indexPlistUpdated, .alreadyInSync:
                 isFallbackMode = false
                 statusMessage = firstError
-            case let .workspaceFallback(reason):
+            case let .workspaceFallback(reason, failedDisplayUUIDs):
                 isFallbackMode = true
-                statusMessage = "Active Space fallback: \(reason)"
-            }
-
-            if didRenderAny || applyMode != .alreadyInSync {
-                let activeHash = source.sha256Prefix
-                Task.detached(priority: .utility) {
-                    store.pruneRenderedCache(keepingHashPrefix: activeHash)
+                for uuid in failedDisplayUUIDs {
+                    updatedStates[uuid] = .failed(reason)
+                }
+                let fallbackMessage = "Active Space fallback: \(reason)"
+                if let firstError {
+                    statusMessage = "\(firstError) (\(fallbackMessage))"
+                } else {
+                    statusMessage = fallbackMessage
                 }
             }
-        } else if let firstError {
-            statusMessage = firstError
-        }
 
-        isSyncing = false
+            displayStates = updatedStates
+            didCommitFinalStates = true
+
+            if (didRenderAny || applyMode != .alreadyInSync), normalized.skippedCount == 0 {
+                let keptURLs = Set(assignments.values)
+                let keptFileNames = Set(keptURLs.map(\.lastPathComponent))
+                let prunedFlags = upscaledFlags.filter { keptFileNames.contains($0.key) }
+                if prunedFlags.count != upscaledFlags.count {
+                    saveUpscaledFlags(prunedFlags)
+                }
+
+                pruneTask?.cancel()
+                pruneTask = Task.detached(priority: .utility) {
+                    guard !Task.isCancelled else { return }
+                    store.pruneRenderedCache(keepingURLs: keptURLs)
+                }
+            }
+        } else {
+            displayStates = updatedStates
+            didCommitFinalStates = true
+            if let firstError {
+                statusMessage = firstError
+            }
+        }
     }
 
     private func catchUpActiveSpace() {
-        guard let source = sourceWallpaper else { return }
-        let currentDisplays = displayInspector.connectedDisplays()
-        displays = currentDisplays
+        guard !isSyncing, let source = sourceWallpaper else { return }
+        let normalized = normalizeDisplays(displayInspector.connectedDisplays())
+        displays = normalized.uiDisplays
 
         var assignments: [String: URL] = [:]
-        for display in currentDisplays {
+        for display in normalized.reconcilableDisplays {
             let targetURL = sourceStore.renderedURL(
                 for: source,
                 display: display,
@@ -427,28 +690,99 @@ final class WallpaperCoordinator {
         }
 
         guard !assignments.isEmpty else { return }
-        applier.catchUpActiveSpace(assignments: assignments)
+        _ = applier.catchUpActiveSpace(assignments: assignments, force: false)
+    }
+
+    private func normalizeDisplays(_ rawDisplays: [DisplayProfile]) -> NormalizedDisplays {
+        var seenUUIDs: Set<String> = []
+        let uniqueDisplays = rawDisplays.filter { seenUUIDs.insert($0.uuid).inserted }
+
+        if displayInspector.isMenuBarAutoHiddenOnDesktop {
+            cachedMenuBarHeights.removeAll()
+            return NormalizedDisplays(
+                uiDisplays: uniqueDisplays,
+                reconcilableDisplays: uniqueDisplays,
+                skippedCount: 0
+            )
+        }
+
+        var uiDisplays: [DisplayProfile] = []
+        var reconcilableDisplays: [DisplayProfile] = []
+        var skippedCount = 0
+
+        for display in uniqueDisplays {
+            let key = DisplayGeometryKey(
+                uuid: display.uuid,
+                pixelWidth: display.pixelWidth,
+                pixelHeight: display.pixelHeight,
+                backingScaleFactor: display.backingScaleFactor
+            )
+
+            if display.menuBarHeightPx > 0 {
+                cachedMenuBarHeights[key] = display.menuBarHeightPx
+                uiDisplays.append(display)
+                reconcilableDisplays.append(display)
+            } else if let cachedHeight = cachedMenuBarHeights[key] {
+                let normalized = display.withMenuBarHeightPx(cachedHeight)
+                uiDisplays.append(normalized)
+                reconcilableDisplays.append(normalized)
+            } else {
+                uiDisplays.append(display)
+                skippedCount += 1
+            }
+        }
+
+        return NormalizedDisplays(
+            uiDisplays: uiDisplays,
+            reconcilableDisplays: reconcilableDisplays,
+            skippedCount: skippedCount
+        )
+    }
+
+    private func loadUpscaledFlags() -> [String: Bool] {
+        userDefaults.dictionary(forKey: Self.upscaledFlagsKey) as? [String: Bool] ?? [:]
+    }
+
+    private func saveUpscaledFlags(_ flags: [String: Bool]) {
+        if flags.isEmpty {
+            userDefaults.removeObject(forKey: Self.upscaledFlagsKey)
+        } else {
+            userDefaults.set(flags, forKey: Self.upscaledFlagsKey)
+        }
     }
 
     private func loadPreviewThumbnail(for url: URL) {
-        Task.detached(priority: .userInitiated) { [weak self] in
-            let options: [CFString: Any] = [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: 560,
-            ]
-            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-                  let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
-            else {
+        previewTask?.cancel()
+        previewTask = Task { @MainActor [weak self] in
+            let decodeTask = Task.detached(priority: .userInitiated) { () -> CGImage? in
+                guard !Task.isCancelled else { return nil }
+                let options: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceThumbnailMaxPixelSize: 560,
+                ]
+                guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+                    return nil
+                }
+                return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+            }
+            let cgImage = await withTaskCancellationHandler {
+                await decodeTask.value
+            } onCancel: {
+                decodeTask.cancel()
+            }
+
+            guard !Task.isCancelled, let self, self.sourceWallpaper?.storedURL == url else {
                 return
             }
 
-            let nsImage = NSImage(
-                cgImage: cgImage,
-                size: NSSize(width: cgImage.width, height: cgImage.height)
-            )
-            await MainActor.run { [weak self] in
-                self?.previewImage = nsImage
+            if let cgImage {
+                self.previewImage = NSImage(
+                    cgImage: cgImage,
+                    size: NSSize(width: cgImage.width, height: cgImage.height)
+                )
+            } else {
+                self.previewImage = nil
             }
         }
     }

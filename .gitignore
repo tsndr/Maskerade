@@ -8,3 +8,9 @@ xcuserdata/
 
 # macOS
 .DS_Store
+
+# Signing & Release
+*.p12
+*.p8
+*.cer
+release.env
