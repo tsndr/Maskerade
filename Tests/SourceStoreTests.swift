@@ -257,6 +257,37 @@ final class SourceStoreTests: XCTestCase {
         )
     }
 
+    func testSaveSourceReusesExistingFileAndSkipsMetadataRewriteWhenUnchanged() throws {
+        let storeDir = tempDir.appendingPathComponent("Store", isDirectory: true)
+        let store = SourceStore(baseDirectory: storeDir)
+        let metadataURL = storeDir.appendingPathComponent("source.json")
+
+        let externalURL = tempDir.appendingPathComponent("photo.png")
+        try writeTinyPNG(to: externalURL)
+
+        let firstSaved = try store.saveSource(from: externalURL)
+        let initialStoredID = try firstSaved.storedURL.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier as? NSObject
+        let initialMetaID = try metadataURL.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier as? NSObject
+
+        // Re-saving the exact same path and content should not rewrite stored file or source.json.
+        let secondSaved = try store.saveSource(from: externalURL)
+        XCTAssertEqual(secondSaved, firstSaved)
+        let secondStoredID = try secondSaved.storedURL.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier as? NSObject
+        let secondMetaID = try metadataURL.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier as? NSObject
+        XCTAssertEqual(secondStoredID, initialStoredID)
+        XCTAssertEqual(secondMetaID, initialMetaID)
+
+        // Saving an identical copy from a different path reuses storedURL but updates source.json.
+        let copyURL = tempDir.appendingPathComponent("photo-copy.png")
+        try FileManager.default.copyItem(at: externalURL, to: copyURL)
+        let thirdSaved = try store.saveSource(from: copyURL)
+        XCTAssertEqual(thirdSaved.storedURL, firstSaved.storedURL)
+        XCTAssertEqual(thirdSaved.originalFileName, "photo-copy.png")
+        let thirdStoredID = try thirdSaved.storedURL.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier as? NSObject
+        XCTAssertEqual(thirdStoredID, initialStoredID)
+        XCTAssertEqual(store.loadCurrentSource()?.originalFileName, "photo-copy.png")
+    }
+
     private func writeTinyPNG(to url: URL, r: UInt8 = 128, g: UInt8 = 128, b: UInt8 = 128) throws {
         let space = CGColorSpace(name: CGColorSpace.sRGB)!
         let ctx = try XCTUnwrap(

@@ -146,7 +146,7 @@ struct SourceStore: Sendable {
         if let fileSize = resourceValues.fileSize, Int64(fileSize) > maxSourceFileBytes {
             throw SourceStoreError.fileTooLarge(externalURL, maxSourceFileBytes)
         }
-        guard WallpaperRenderer.canDecodeImage(at: resolvedURL) else {
+        guard let (_, outputExtension) = WallpaperRenderer.inspectDecodableOutputFormat(at: resolvedURL) else {
             throw SourceStoreError.unsupportedImage(externalURL)
         }
 
@@ -165,12 +165,22 @@ struct SourceStore: Sendable {
             }
         }
 
-        let hashPrefix = try Self.streamAndHash(
-            from: resolvedURL,
-            to: tempURL,
-            externalURL: externalURL,
-            maxBytes: maxSourceFileBytes
-        )
+        let hashPrefix: String
+        let byteCount: Int64
+        if Self.cloneFile(from: resolvedURL, to: tempURL) {
+            (hashPrefix, byteCount) = try Self.hashFile(
+                at: tempURL,
+                externalURL: externalURL,
+                maxBytes: maxSourceFileBytes
+            )
+        } else {
+            (hashPrefix, byteCount) = try Self.streamAndHash(
+                from: resolvedURL,
+                to: tempURL,
+                externalURL: externalURL,
+                maxBytes: maxSourceFileBytes
+            )
+        }
 
         let originalExt = externalURL.pathExtension.isEmpty
             ? resolvedURL.pathExtension.lowercased()
@@ -178,10 +188,14 @@ struct SourceStore: Sendable {
         let storedFileName = originalExt.isEmpty ? "source_\(hashPrefix)" : "source_\(hashPrefix).\(originalExt)"
         let storedURL = sourceDirectory.appendingPathComponent(storedFileName, isDirectory: false)
 
-        try Self.atomicRename(from: tempURL, to: storedURL)
-        tempRemoved = true
+        let existingValues = try? storedURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+        let storedAlreadyMatches = existingValues?.isRegularFile == true
+            && existingValues?.fileSize.map(Int64.init) == byteCount
+        if !storedAlreadyMatches {
+            try Self.atomicRename(from: tempURL, to: storedURL)
+            tempRemoved = true
+        }
 
-        let (_, outputExtension) = WallpaperRenderer.preferredOutputFormat(for: storedURL)
         let metadata = SourceWallpaper(
             storedURL: storedURL,
             storedFileName: storedFileName,
@@ -191,8 +205,12 @@ struct SourceStore: Sendable {
             outputExtension: outputExtension
         )
 
-        let encoded = try JSONEncoder().encode(metadata)
-        try encoded.write(to: metadataURL, options: .atomic)
+        let existingMetadata = (try? Data(contentsOf: metadataURL))
+            .flatMap { try? JSONDecoder().decode(SourceWallpaper.self, from: $0) }
+        if existingMetadata != metadata {
+            let encoded = try JSONEncoder().encode(metadata)
+            try encoded.write(to: metadataURL, options: .atomic)
+        }
 
         if let existing = try? fm.contentsOfDirectory(at: sourceDirectory, includingPropertiesForKeys: nil) {
             for item in existing {
@@ -251,12 +269,55 @@ struct SourceStore: Sendable {
         }
     }
 
+    private static func cloneFile(from sourceURL: URL, to destinationURL: URL) -> Bool {
+        let status: Int32 = sourceURL.withUnsafeFileSystemRepresentation { src in
+            destinationURL.withUnsafeFileSystemRepresentation { dst in
+                guard let src, let dst else { return -1 }
+                return Darwin.clonefile(src, dst, 0)
+            }
+        }
+        return status == 0
+    }
+
+    private static func hashFile(
+        at fileURL: URL,
+        externalURL: URL,
+        maxBytes: Int64
+    ) throws -> (hashPrefix: String, byteCount: Int64) {
+        let readHandle = try FileHandle(forReadingFrom: fileURL)
+        defer { try? readHandle.close() }
+
+        var hasher = SHA256()
+        var totalBytes: Int64 = 0
+
+        while true {
+            let shouldContinue: Bool = try autoreleasepool {
+                guard let chunk = try readHandle.read(upToCount: 1_048_576), !chunk.isEmpty else {
+                    return false
+                }
+                totalBytes += Int64(chunk.count)
+                if totalBytes > maxBytes {
+                    throw SourceStoreError.fileTooLarge(externalURL, maxBytes)
+                }
+                hasher.update(data: chunk)
+                return true
+            }
+            if !shouldContinue {
+                break
+            }
+        }
+
+        let digest = hasher.finalize()
+        let prefix = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+        return (prefix, totalBytes)
+    }
+
     private static func streamAndHash(
         from sourceURL: URL,
         to destinationURL: URL,
         externalURL: URL,
         maxBytes: Int64
-    ) throws -> String {
+    ) throws -> (hashPrefix: String, byteCount: Int64) {
         let readHandle = try FileHandle(forReadingFrom: sourceURL)
         defer { try? readHandle.close() }
 
@@ -296,7 +357,8 @@ struct SourceStore: Sendable {
         writeClosed = true
 
         let digest = hasher.finalize()
-        return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+        let prefix = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+        return (prefix, totalBytes)
     }
 
     private static func atomicRename(from sourceURL: URL, to destinationURL: URL) throws {

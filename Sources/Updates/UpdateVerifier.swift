@@ -232,16 +232,22 @@ struct UpdateVerifier: UpdateVerifying {
 
         var hasher = SHA256()
         while true {
-            let chunk: Data?
-            do {
-                chunk = try handle.read(upToCount: 64 * 1024)
-            } catch {
-                throw UpdateVerificationError.unreadableFile
+            let shouldContinue: Bool = try autoreleasepool {
+                let chunk: Data?
+                do {
+                    chunk = try handle.read(upToCount: 1_048_576)
+                } catch {
+                    throw UpdateVerificationError.unreadableFile
+                }
+                guard let chunk, !chunk.isEmpty else {
+                    return false
+                }
+                hasher.update(data: chunk)
+                return true
             }
-            guard let chunk, !chunk.isEmpty else {
+            if !shouldContinue {
                 break
             }
-            hasher.update(data: chunk)
         }
 
         let digest = hasher.finalize()

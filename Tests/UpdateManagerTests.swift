@@ -93,14 +93,26 @@ private final class MockUpdateFetcher: UpdateFetching, Sendable {
 }
 
 private final class MockUpdateVerifier: UpdateVerifying, Sendable {
-    private let identityLock: OSAllocatedUnfairLock<UpdateIdentity?>
+    private struct State: Sendable {
+        var identity: UpdateIdentity?
+        var identityCheckCount = 0
+    }
+
+    private let state: OSAllocatedUnfairLock<State>
 
     init(identity: UpdateIdentity? = UpdateIdentity(bundleIdentifier: "dev.tsndr.maskerade", teamIdentifier: "AB12CD34EF")) {
-        self.identityLock = OSAllocatedUnfairLock(initialState: identity)
+        self.state = OSAllocatedUnfairLock(initialState: State(identity: identity))
+    }
+
+    var identityCheckCount: Int {
+        state.withLock { $0.identityCheckCount }
     }
 
     func currentAppIdentity() -> UpdateIdentity? {
-        identityLock.withLock { $0 }
+        state.withLock { state in
+            state.identityCheckCount += 1
+            return state.identity
+        }
     }
 
     func verifySHA256(fileURL: URL, expectedHex: String) throws {}
@@ -445,6 +457,54 @@ final class UpdateManagerTests: XCTestCase {
         } else {
             XCTFail("Expected downloading state")
         }
+    }
+
+    func testCachesAppIdentityAcrossInvokedChecksAndInstall() async throws {
+        let manifest = makeManifest(version: "1.2.0", build: 20)
+        let downloadedDMG = FileManager.default.temporaryDirectory.appendingPathComponent("cache-test-\(UUID().uuidString).dmg")
+        try Data("dmg".utf8).write(to: downloadedDMG)
+
+        let fetcher = MockUpdateFetcher(manifest: manifest, downloadURL: downloadedDMG)
+        let verifier = MockUpdateVerifier()
+        let installer = MockUpdateInstaller()
+        let clock = MockClock()
+        var terminated = false
+
+        let manager = UpdateManager(
+            fetcher: fetcher,
+            verifier: verifier,
+            installer: installer,
+            currentVersionProvider: { AppVersionInfo(version: SemanticVersion(major: 1, minor: 0, patch: 0), build: 10) },
+            autoUpdateEnabledProvider: { true },
+            osVersionProvider: { OperatingSystemVersion(majorVersion: 26, minorVersion: 0, patchVersion: 0) },
+            now: { clock.now },
+            userDefaults: defaults,
+            terminateApp: { terminated = true },
+            sleep: { _ in try await Task.sleep(for: .seconds(3600)) }
+        )
+        defer { manager.stop() }
+
+        manager.start()
+        try await waitUntil { fetcher.fetchCount == 1 && manager.state == .available(manifest) }
+        XCTAssertEqual(verifier.identityCheckCount, 1)
+
+        // Repeated popover opens within the interval must not re-check identity or fetch.
+        for _ in 0..<5 {
+            manager.checkIfInvokedIntervalElapsed()
+        }
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(fetcher.fetchCount, 1)
+        XCTAssertEqual(verifier.identityCheckCount, 1)
+
+        // Elapsed check and subsequent install must reuse the cached identity.
+        clock.advance(by: 61 * 60)
+        manager.checkIfInvokedIntervalElapsed()
+        try await waitUntil { fetcher.fetchCount == 2 }
+        XCTAssertEqual(verifier.identityCheckCount, 1)
+
+        manager.installAvailableUpdate()
+        try await waitUntil { terminated }
+        XCTAssertEqual(verifier.identityCheckCount, 1)
     }
 
     private func makeManifest(version: String, build: Int) -> UpdateManifest {

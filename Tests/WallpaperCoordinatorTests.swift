@@ -24,6 +24,7 @@ private struct MockTestError: LocalizedError, Equatable, Sendable {
 private final class MockDisplayInspector: DisplayInspecting {
     var displays: [DisplayProfile]
     var isMenuBarAutoHiddenOnDesktop: Bool
+    var connectedDisplaysCallCount: Int = 0
 
     init(
         displays: [DisplayProfile] = [],
@@ -34,7 +35,8 @@ private final class MockDisplayInspector: DisplayInspecting {
     }
 
     func connectedDisplays() -> [DisplayProfile] {
-        displays
+        connectedDisplaysCallCount += 1
+        return displays
     }
 
     func screen(for uuid: String) -> NSScreen? {
@@ -229,7 +231,17 @@ private final class MockWallpaperApplier: WallpaperApplying, Sendable {
 
 @MainActor
 private final class MockLoginItemManager: LoginItemManaging {
-    var status: SMAppService.Status = .notRegistered
+    private var _status: SMAppService.Status = .notRegistered
+    var statusReadCount: Int = 0
+    var status: SMAppService.Status {
+        get {
+            statusReadCount += 1
+            return _status
+        }
+        set {
+            _status = newValue
+        }
+    }
     var resultStatusOnEnable: SMAppService.Status = .enabled
     var errorToThrow: Error?
     var setEnabledCalls: [Bool] = []
@@ -1337,5 +1349,34 @@ final class WallpaperCoordinatorTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(150))
         XCTAssertEqual(state.displayChangesCount, 0)
         XCTAssertEqual(state.spaceChangesCount, 0)
+    }
+
+    @MainActor
+    func testStartAvoidsDuplicateDisplayInspectionAndDefersPreviewUntilPopoverRefresh() async throws {
+        let display = makeDisplay(uuid: "UUID-START")
+        let harness = try makeHarness(displays: [display])
+        defer { harness.cleanup() }
+
+        let imageURL = harness.tempDir.appendingPathComponent("start.png")
+        try writeTinyPNG(to: imageURL)
+        _ = try harness.store.saveSource(from: imageURL)
+
+        let statusReadsBeforeStart = harness.loginItemManager.statusReadCount
+        harness.coordinator.start()
+
+        let didApply = await waitUntil {
+            harness.coordinator.displayStates["UUID-START"] == .applied(wasUpscaled: false)
+        }
+        XCTAssertTrue(didApply)
+        XCTAssertEqual(harness.inspector.connectedDisplaysCallCount, 1)
+        XCTAssertEqual(harness.loginItemManager.statusReadCount - statusReadsBeforeStart, 1)
+        XCTAssertNil(harness.coordinator.previewImage)
+
+        let statusReadsBeforeRefresh = harness.loginItemManager.statusReadCount
+        harness.coordinator.refreshPopoverState()
+        XCTAssertEqual(harness.loginItemManager.statusReadCount - statusReadsBeforeRefresh, 1)
+
+        let didLoadPreview = await waitUntil { harness.coordinator.previewImage != nil }
+        XCTAssertTrue(didLoadPreview)
     }
 }

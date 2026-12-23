@@ -5,7 +5,21 @@ import CoreGraphics
 protocol DisplayInspecting: Sendable {
     func connectedDisplays() -> [DisplayProfile]
     func screen(for uuid: String) -> NSScreen?
+    func screens(for uuids: Set<String>) -> [String: NSScreen]
     var isMenuBarAutoHiddenOnDesktop: Bool { get }
+}
+
+extension DisplayInspecting {
+    func screens(for uuids: Set<String>) -> [String: NSScreen] {
+        var matched: [String: NSScreen] = [:]
+        matched.reserveCapacity(uuids.count)
+        for uuid in uuids {
+            if let screen = screen(for: uuid) {
+                matched[uuid] = screen
+            }
+        }
+        return matched
+    }
 }
 
 @MainActor
@@ -70,6 +84,26 @@ struct DisplayInspector: DisplayInspecting {
             }
         }
         return nil
+    }
+
+    func screens(for uuids: Set<String>) -> [String: NSScreen] {
+        guard !uuids.isEmpty else { return [:] }
+        var matched: [String: NSScreen] = [:]
+        matched.reserveCapacity(uuids.count)
+        for screen in NSScreen.screens {
+            guard let displayID = Self.displayID(for: screen),
+                  let screenUUID = Self.displayUUID(for: displayID),
+                  uuids.contains(screenUUID),
+                  matched[screenUUID] == nil
+            else {
+                continue
+            }
+            matched[screenUUID] = screen
+            if matched.count == uuids.count {
+                break
+            }
+        }
+        return matched
     }
 
     static func filterMenuBarWindowBounds(

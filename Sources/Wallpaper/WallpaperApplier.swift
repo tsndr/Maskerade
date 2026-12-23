@@ -131,17 +131,18 @@ struct WallpaperApplier: WallpaperApplying, Sendable {
     @MainActor
     func catchUpActiveSpace(assignments: [String: URL], force: Bool) {
         let inspector: any DisplayInspecting = displayInspector ?? DisplayInspector()
+        let matchedScreens = inspector.screens(for: Set(assignments.keys))
 
         for (uuid, targetURL) in assignments {
-            guard let screen = inspector.screen(for: uuid) else { continue }
-            let currentURL = currentDesktopImageURL(for: screen)?
-                .resolvingSymlinksInPath()
-                .standardizedFileURL
-            let expectedURL = targetURL
-                .resolvingSymlinksInPath()
-                .standardizedFileURL
-            if force || currentURL != expectedURL {
-                try? applyToScreen(targetURL, screen: screen, forceReload: force)
+            guard let screen = matchedScreens[uuid] else { continue }
+            let alreadyMatches = Self.fileURLsMatch(currentDesktopImageURL(for: screen), targetURL)
+            if force || !alreadyMatches {
+                try? applyToScreen(
+                    targetURL,
+                    screen: screen,
+                    forceReload: force,
+                    currentURLMatchesTarget: alreadyMatches
+                )
             }
         }
     }
@@ -164,10 +165,11 @@ struct WallpaperApplier: WallpaperApplying, Sendable {
     @MainActor
     private func applyViaWorkspace(assignments: [String: URL], force: Bool) -> Set<String> {
         let inspector: any DisplayInspecting = displayInspector ?? DisplayInspector()
+        let matchedScreens = inspector.screens(for: Set(assignments.keys))
         var failedDisplayUUIDs: Set<String> = []
 
         for (uuid, targetURL) in assignments {
-            guard let screen = inspector.screen(for: uuid) else {
+            guard let screen = matchedScreens[uuid] else {
                 failedDisplayUUIDs.insert(uuid)
                 continue
             }
@@ -190,7 +192,12 @@ struct WallpaperApplier: WallpaperApplying, Sendable {
     }
 
     @MainActor
-    private func applyToScreen(_ imageURL: URL, screen: NSScreen, forceReload: Bool) throws {
+    private func applyToScreen(
+        _ imageURL: URL,
+        screen: NSScreen,
+        forceReload: Bool,
+        currentURLMatchesTarget: Bool? = nil
+    ) throws {
         let options: [NSWorkspace.DesktopImageOptionKey: Any] = [
             .imageScaling: NSImageScaling.scaleProportionallyUpOrDown.rawValue,
             .allowClipping: true,
@@ -200,13 +207,9 @@ struct WallpaperApplier: WallpaperApplying, Sendable {
         }
 
         if forceReload {
-            let currentURL = currentDesktopImageURL(for: screen)?
-                .resolvingSymlinksInPath()
-                .standardizedFileURL
-            let expectedURL = imageURL
-                .resolvingSymlinksInPath()
-                .standardizedFileURL
-            if currentURL == expectedURL {
+            let matchesCurrent = currentURLMatchesTarget
+                ?? Self.fileURLsMatch(currentDesktopImageURL(for: screen), imageURL)
+            if matchesCurrent {
                 let hopURL = Self.makeReloadHopURL(for: imageURL)
                 defer { try? FileManager.default.removeItem(at: hopURL) }
                 try? apply(hopURL, screen, options)
@@ -214,6 +217,15 @@ struct WallpaperApplier: WallpaperApplying, Sendable {
         }
 
         try apply(imageURL, screen, options)
+    }
+
+    private static func fileURLsMatch(_ lhs: URL?, _ rhs: URL) -> Bool {
+        guard let lhs else { return false }
+        if lhs == rhs || lhs.standardizedFileURL == rhs.standardizedFileURL {
+            return true
+        }
+        return lhs.resolvingSymlinksInPath().standardizedFileURL
+            == rhs.resolvingSymlinksInPath().standardizedFileURL
     }
 
     private static func makeReloadHopURL(for targetURL: URL) -> URL {

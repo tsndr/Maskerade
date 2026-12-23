@@ -53,6 +53,9 @@ struct WallpaperRenderer: WallpaperRendering {
         UTType.jpeg.identifier,
         UTType.png.identifier,
     ]
+    private static let supportedOutputTypes: Set<String> = Set(
+        (CGImageDestinationCopyTypeIdentifiers() as? [String]) ?? []
+    ).intersection(allowedOutputTypes)
 
     let cornerRadiusPoints: CGFloat
     let compressionQuality: Double
@@ -65,16 +68,15 @@ struct WallpaperRenderer: WallpaperRendering {
         self.compressionQuality = compressionQuality
     }
 
-    static func preferredOutputFormat(for sourceURL: URL) -> (uti: CFString, fileExtension: String) {
-        let supportedTypes = Set((CGImageDestinationCopyTypeIdentifiers() as? [String]) ?? [])
-            .intersection(allowedOutputTypes)
-
-        if let source = CGImageSourceCreateWithURL(sourceURL as CFURL, nil),
-           let sourceType = CGImageSourceGetType(source) as String?,
-           supportedTypes.contains(sourceType)
+    static func preferredOutputFormat(
+        for imageSource: CGImageSource,
+        fallbackExtension: String = ""
+    ) -> (uti: CFString, fileExtension: String) {
+        if let sourceType = CGImageSourceGetType(imageSource) as String?,
+           supportedOutputTypes.contains(sourceType)
         {
             let ext = UTType(sourceType)?.preferredFilenameExtension
-                ?? sourceURL.pathExtension.lowercased()
+                ?? fallbackExtension.lowercased()
             let cleanExt = ext.isEmpty ? "png" : ext
             return (sourceType as CFString, cleanExt)
         }
@@ -82,7 +84,14 @@ struct WallpaperRenderer: WallpaperRendering {
         return (UTType.png.identifier as CFString, "png")
     }
 
-    static func canDecodeImage(at url: URL) -> Bool {
+    static func preferredOutputFormat(for sourceURL: URL) -> (uti: CFString, fileExtension: String) {
+        guard let source = CGImageSourceCreateWithURL(sourceURL as CFURL, nil) else {
+            return (UTType.png.identifier as CFString, "png")
+        }
+        return preferredOutputFormat(for: source, fallbackExtension: sourceURL.pathExtension)
+    }
+
+    static func inspectDecodableOutputFormat(at url: URL) -> (uti: CFString, fileExtension: String)? {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
               let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let width = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
@@ -90,7 +99,7 @@ struct WallpaperRenderer: WallpaperRendering {
               width > 0,
               height > 0
         else {
-            return false
+            return nil
         }
 
         let options: [CFString: Any] = [
@@ -99,7 +108,15 @@ struct WallpaperRenderer: WallpaperRendering {
             kCGImageSourceThumbnailMaxPixelSize: 64,
             kCGImageSourceShouldCache: false,
         ]
-        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) != nil
+        guard CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) != nil else {
+            return nil
+        }
+
+        return preferredOutputFormat(for: source, fallbackExtension: url.pathExtension)
+    }
+
+    static func canDecodeImage(at url: URL) -> Bool {
+        inspectDecodableOutputFormat(at: url) != nil
     }
 
     func render(
@@ -235,15 +252,21 @@ struct WallpaperRenderer: WallpaperRendering {
             throw WallpaperRendererError.imageExtractionFailed
         }
 
-        let (outputUTI, _) = Self.preferredOutputFormat(for: sourceURL)
+        let (outputUTI, _) = Self.preferredOutputFormat(
+            for: source,
+            fallbackExtension: sourceURL.pathExtension
+        )
         let parentDir = destinationURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
 
         let tempURL = parentDir.appendingPathComponent(
             ".\(destinationURL.lastPathComponent).\(UUID().uuidString).tmp"
         )
+        var movedTemp = false
         defer {
-            try? FileManager.default.removeItem(at: tempURL)
+            if !movedTemp {
+                try? FileManager.default.removeItem(at: tempURL)
+            }
         }
 
         guard let destination = CGImageDestinationCreateWithURL(tempURL as CFURL, outputUTI, 1, nil) else {
@@ -260,6 +283,7 @@ struct WallpaperRenderer: WallpaperRendering {
         }
 
         try Self.atomicMove(from: tempURL, to: destinationURL)
+        movedTemp = true
 
         return RenderResult(
             outputURL: destinationURL,

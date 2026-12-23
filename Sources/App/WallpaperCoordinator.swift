@@ -42,7 +42,9 @@ final class WallpaperCoordinator {
     private(set) var hasBackup: Bool = false
     var hideMenuBarIcon: Bool {
         didSet {
-            userDefaults.set(hideMenuBarIcon, forKey: Self.hideMenuBarIconKey)
+            if hideMenuBarIcon != oldValue {
+                userDefaults.set(hideMenuBarIcon, forKey: Self.hideMenuBarIconKey)
+            }
         }
     }
 
@@ -81,6 +83,7 @@ final class WallpaperCoordinator {
     private var isOpeningPanel: Bool = false
     private var activeOpenPanel: NSOpenPanel?
     private var hasStarted: Bool = false
+    private var loadedPreviewURL: URL?
     private var cachedMenuBarHeights: [DisplayGeometryKey: Int] = [:]
 
     init(
@@ -155,15 +158,12 @@ final class WallpaperCoordinator {
         guard !hasStarted else { return }
         hasStarted = true
 
-        launchAtLogin = loginItemManager.isEnabled
-        requiresLoginItemApproval = loginItemManager.requiresApproval
-        hasBackup = applier.hasBackup
-        displays = normalizeDisplays(displayInspector.connectedDisplays()).uiDisplays
+        refreshLoginItemState()
+        updateHasBackup(applier.hasBackup)
         sourceWallpaper = sourceStore.loadCurrentSource()
 
-        if let source = sourceWallpaper {
-            loadPreviewThumbnail(for: source.storedURL)
-        }
+        let initialDisplays = displayInspector.connectedDisplays()
+        updateDisplays(normalizeDisplays(initialDisplays).uiDisplays)
 
         let monitor = DisplayMonitor(
             onDisplaysChanged: { [weak self] in
@@ -177,7 +177,7 @@ final class WallpaperCoordinator {
         self.displayMonitor = monitor
 
         if sourceWallpaper != nil {
-            scheduleReconcile(force: false)
+            scheduleReconcile(force: false, preloadedDisplays: initialDisplays)
         }
     }
 
@@ -205,10 +205,12 @@ final class WallpaperCoordinator {
     }
 
     func refreshPopoverState() {
-        launchAtLogin = loginItemManager.isEnabled
-        requiresLoginItemApproval = loginItemManager.requiresApproval
-        hasBackup = applier.hasBackup
-        displays = normalizeDisplays(displayInspector.connectedDisplays()).uiDisplays
+        refreshLoginItemState()
+        updateHasBackup(applier.hasBackup)
+        updateDisplays(normalizeDisplays(displayInspector.connectedDisplays()).uiDisplays)
+        if let source = sourceWallpaper, loadedPreviewURL != source.storedURL {
+            loadPreviewThumbnail(for: source.storedURL)
+        }
     }
 
     func resetWallpapers() {
@@ -237,11 +239,14 @@ final class WallpaperCoordinator {
         // Clear selection before awaiting restore so concurrent display events cannot re-apply it.
         sourceWallpaper = nil
         previewImage = nil
-        displayStates = Dictionary(
-            displays.map { ($0.uuid, .idle) },
-            uniquingKeysWith: { first, _ in first }
+        loadedPreviewURL = nil
+        updateDisplayStates(
+            Dictionary(
+                displays.map { ($0.uuid, .idle) },
+                uniquingKeysWith: { first, _ in first }
+            )
         )
-        isFallbackMode = false
+        updateIsFallbackMode(false)
         saveUpscaledFlags([:])
 
         defer {
@@ -269,7 +274,7 @@ final class WallpaperCoordinator {
             }
         }
 
-        hasBackup = applier.hasBackup
+        updateHasBackup(applier.hasBackup)
 
         if let restoreError {
             statusMessage = "Could not restore original wallpapers: \(restoreError.localizedDescription)"
@@ -297,10 +302,13 @@ final class WallpaperCoordinator {
 
         sourceWallpaper = nil
         previewImage = nil
-        isFallbackMode = false
-        displayStates = Dictionary(
-            displays.map { ($0.uuid, .idle) },
-            uniquingKeysWith: { first, _ in first }
+        loadedPreviewURL = nil
+        updateIsFallbackMode(false)
+        updateDisplayStates(
+            Dictionary(
+                displays.map { ($0.uuid, .idle) },
+                uniquingKeysWith: { first, _ in first }
+            )
         )
         saveUpscaledFlags([:])
     }
@@ -416,7 +424,9 @@ final class WallpaperCoordinator {
             switch result {
             case let .success(saved):
                 self.sourceWallpaper = saved
-                self.loadPreviewThumbnail(for: saved.storedURL)
+                if self.loadedPreviewURL != saved.storedURL {
+                    self.loadPreviewThumbnail(for: saved.storedURL)
+                }
                 self.scheduleReconcile(force: false)
             case let .failure(error):
                 self.isSyncing = false
@@ -426,37 +436,34 @@ final class WallpaperCoordinator {
     }
 
     func refreshNow() {
-        launchAtLogin = loginItemManager.isEnabled
-        requiresLoginItemApproval = loginItemManager.requiresApproval
-        hasBackup = applier.hasBackup
+        refreshLoginItemState()
+        updateHasBackup(applier.hasBackup)
         scheduleReconcile(force: true)
     }
 
     func setLaunchAtLogin(_ enabled: Bool) {
         do {
             try loginItemManager.setEnabled(enabled)
-            launchAtLogin = loginItemManager.isEnabled
-            requiresLoginItemApproval = loginItemManager.requiresApproval
+            refreshLoginItemState()
             if enabled && requiresLoginItemApproval {
                 statusMessage = "Approve Maskerade in System Settings > Login Items to finish enabling Launch at Login."
             } else if statusMessage?.contains("Login Items") == true || statusMessage?.contains("Launch at Login") == true {
                 statusMessage = nil
             }
         } catch {
-            launchAtLogin = loginItemManager.isEnabled
-            requiresLoginItemApproval = loginItemManager.requiresApproval
+            refreshLoginItemState()
             statusMessage = "Launch at Login failed: \(error.localizedDescription)"
         }
     }
 
-    private func scheduleReconcile(force: Bool) {
+    private func scheduleReconcile(force: Bool, preloadedDisplays: [DisplayProfile]? = nil) {
         activeSyncTask?.cancel()
         activeSyncTask = Task { @MainActor [weak self] in
-            await self?.reconcile(force: force)
+            await self?.reconcile(force: force, preloadedDisplays: preloadedDisplays)
         }
     }
 
-    func reconcile(force: Bool) async {
+    func reconcile(force: Bool, preloadedDisplays: [DisplayProfile]? = nil) async {
         syncGeneration += 1
         let generation = syncGeneration
 
@@ -477,28 +484,32 @@ final class WallpaperCoordinator {
 
         guard !Task.isCancelled else { return }
 
-        let normalized = normalizeDisplays(displayInspector.connectedDisplays())
-        displays = normalized.uiDisplays
+        let normalized = normalizeDisplays(preloadedDisplays ?? displayInspector.connectedDisplays())
+        updateDisplays(normalized.uiDisplays)
 
         guard let source = sourceWallpaper else {
-            displayStates = Dictionary(
-                normalized.uiDisplays.map { ($0.uuid, .idle) },
-                uniquingKeysWith: { first, _ in first }
+            updateDisplayStates(
+                Dictionary(
+                    normalized.uiDisplays.map { ($0.uuid, .idle) },
+                    uniquingKeysWith: { first, _ in first }
+                )
             )
             didCommitFinalStates = true
             return
         }
 
         guard !normalized.uiDisplays.isEmpty else {
-            displayStates = [:]
+            updateDisplayStates([:])
             didCommitFinalStates = true
             return
         }
 
         guard !normalized.reconcilableDisplays.isEmpty else {
-            displayStates = Dictionary(
-                normalized.uiDisplays.map { ($0.uuid, previousStates[$0.uuid] ?? .idle) },
-                uniquingKeysWith: { first, _ in first }
+            updateDisplayStates(
+                Dictionary(
+                    normalized.uiDisplays.map { ($0.uuid, previousStates[$0.uuid] ?? .idle) },
+                    uniquingKeysWith: { first, _ in first }
+                )
             )
             didCommitFinalStates = true
             return
@@ -645,22 +656,23 @@ final class WallpaperCoordinator {
             }
         }
 
-        if upscaledFlagsChanged {
-            saveUpscaledFlags(upscaledFlags)
-        }
-
         if !assignments.isEmpty {
             let applyMode = await applier.applyAllSpaces(assignments: assignments, force: force)
-            guard generation == syncGeneration, !Task.isCancelled else { return }
+            guard generation == syncGeneration, !Task.isCancelled else {
+                if upscaledFlagsChanged {
+                    saveUpscaledFlags(upscaledFlags)
+                }
+                return
+            }
 
-            hasBackup = applier.hasBackup
+            updateHasBackup(applier.hasBackup)
 
             switch applyMode {
             case .indexPlistUpdated, .alreadyInSync:
-                isFallbackMode = false
+                updateIsFallbackMode(false)
                 statusMessage = firstError
             case let .workspaceFallback(reason, failedDisplayUUIDs):
-                isFallbackMode = true
+                updateIsFallbackMode(true)
                 for uuid in failedDisplayUUIDs {
                     updatedStates[uuid] = .failed(reason)
                 }
@@ -672,14 +684,15 @@ final class WallpaperCoordinator {
                 }
             }
 
-            displayStates = updatedStates
+            updateDisplayStates(updatedStates)
             didCommitFinalStates = true
 
             if (didRenderAny || applyMode != .alreadyInSync), normalized.skippedCount == 0 {
                 let activePrefix = "\(source.sha256Prefix)_"
                 let prunedFlags = upscaledFlags.filter { $0.key.hasPrefix(activePrefix) }
                 if prunedFlags.count != upscaledFlags.count {
-                    saveUpscaledFlags(prunedFlags)
+                    upscaledFlags = prunedFlags
+                    upscaledFlagsChanged = true
                 }
 
                 let hashPrefix = source.sha256Prefix
@@ -689,8 +702,15 @@ final class WallpaperCoordinator {
                     store.pruneRenderedCache(keepingHashPrefix: hashPrefix)
                 }
             }
+
+            if upscaledFlagsChanged {
+                saveUpscaledFlags(upscaledFlags)
+            }
         } else {
-            displayStates = updatedStates
+            if upscaledFlagsChanged {
+                saveUpscaledFlags(upscaledFlags)
+            }
+            updateDisplayStates(updatedStates)
             didCommitFinalStates = true
             if let firstError {
                 statusMessage = firstError
@@ -701,7 +721,7 @@ final class WallpaperCoordinator {
     private func catchUpActiveSpace() {
         guard !isSyncing, let source = sourceWallpaper else { return }
         let normalized = normalizeDisplays(displayInspector.connectedDisplays())
-        displays = normalized.uiDisplays
+        updateDisplays(normalized.uiDisplays)
 
         var assignments: [String: URL] = [:]
         for display in normalized.reconcilableDisplays {
@@ -803,13 +823,51 @@ final class WallpaperCoordinator {
             }
 
             if let cgImage {
+                self.loadedPreviewURL = url
                 self.previewImage = NSImage(
                     cgImage: cgImage,
                     size: NSSize(width: cgImage.width, height: cgImage.height)
                 )
             } else {
+                self.loadedPreviewURL = nil
                 self.previewImage = nil
             }
+        }
+    }
+
+    private func refreshLoginItemState() {
+        let status = loginItemManager.status
+        let enabled = status == .enabled
+        let approval = status == .requiresApproval
+        if launchAtLogin != enabled {
+            launchAtLogin = enabled
+        }
+        if requiresLoginItemApproval != approval {
+            requiresLoginItemApproval = approval
+        }
+    }
+
+    private func updateDisplays(_ newDisplays: [DisplayProfile]) {
+        if displays != newDisplays {
+            displays = newDisplays
+        }
+    }
+
+    private func updateDisplayStates(_ newStates: [String: DisplaySyncState]) {
+        if displayStates != newStates {
+            displayStates = newStates
+        }
+    }
+
+    private func updateHasBackup(_ newValue: Bool) {
+        if hasBackup != newValue {
+            hasBackup = newValue
+        }
+    }
+
+    private func updateIsFallbackMode(_ newValue: Bool) {
+        if isFallbackMode != newValue {
+            isFallbackMode = newValue
         }
     }
 }

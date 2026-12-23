@@ -67,14 +67,14 @@ struct IndexPlistStore: Sendable {
 
     func isInSync(assignments: [String: URL]) throws -> Bool {
         guard !assignments.isEmpty else { return true }
-        let root = try loadRootDictionary()
+        let (root, _) = try loadRootDictionary()
         return try isInSync(root: root, assignments: assignments)
     }
 
     func apply(assignments: [String: URL], force: Bool = false) throws -> IndexPlistApplyOutcome {
         guard !assignments.isEmpty else { return .alreadyInSync }
 
-        let root = try loadRootDictionary()
+        let (root, rawData) = try loadRootDictionary()
 
         if !force, try isInSync(root: root, assignments: assignments) {
             return .alreadyInSync
@@ -87,11 +87,12 @@ struct IndexPlistStore: Sendable {
             throw IndexPlistStoreError.invalidSchema("Missing SystemDefault, Displays, or Spaces")
         }
 
-        createOneTimeBackupIfNeeded()
+        createOneTimeBackupIfNeeded(rawData: rawData)
 
         let now = Date()
         for (uuid, targetURL) in assignments {
-            let desktopPayload = try Self.makeDesktopDictionary(for: targetURL, timestamp: now)
+            let configData = try Self.makeImageConfigData(for: targetURL)
+            let desktopPayload = Self.makeDesktopDictionary(configData: configData, timestamp: now)
             try Self.setDesktop(desktopPayload, forKey: uuid, in: displaysDict, template: systemDefault)
 
             for spaceValue in spacesDict.allValues {
@@ -104,11 +105,11 @@ struct IndexPlistStore: Sendable {
                     space["Displays"] = spaceDisplays
                 }
 
-                let perSpaceDesktop = try Self.makeDesktopDictionary(for: targetURL, timestamp: now)
+                let perSpaceDesktop = Self.makeDesktopDictionary(configData: configData, timestamp: now)
                 try Self.setDesktop(perSpaceDesktop, forKey: uuid, in: spaceDisplays, template: systemDefault)
 
                 if spaceDisplays.count == 1, assignments.count == 1 {
-                    let defaultDesktop = try Self.makeDesktopDictionary(for: targetURL, timestamp: now)
+                    let defaultDesktop = Self.makeDesktopDictionary(configData: configData, timestamp: now)
                     try Self.setDesktop(defaultDesktop, forKey: "Default", in: space, template: systemDefault)
                 }
             }
@@ -184,8 +185,22 @@ struct IndexPlistStore: Sendable {
         }
 
         for (uuid, targetURL) in assignments {
+            let targetAbsoluteString = targetURL.absoluteString
+            let targetStandardized = targetURL.standardizedFileURL
+            var resolvedTargetURL: URL?
+
+            let matchesTarget: (String?) -> Bool = { extractedURLString in
+                Self.urlsMatch(
+                    extractedURLString,
+                    targetAbsoluteString: targetAbsoluteString,
+                    targetStandardized: targetStandardized,
+                    targetURL: targetURL,
+                    resolvedTargetCache: &resolvedTargetURL
+                )
+            }
+
             guard let displayEntry = displaysDict[uuid] as? NSDictionary,
-                  Self.urlsMatch(Self.extractImageURLString(from: displayEntry), targetURL: targetURL)
+                  matchesTarget(Self.extractImageURLString(from: displayEntry))
             else {
                 return false
             }
@@ -194,7 +209,7 @@ struct IndexPlistStore: Sendable {
                 guard let space = spaceValue as? NSDictionary else { continue }
                 guard let spaceDisplays = space["Displays"] as? NSDictionary,
                       let spaceDisplayEntry = spaceDisplays[uuid] as? NSDictionary,
-                      Self.urlsMatch(Self.extractImageURLString(from: spaceDisplayEntry), targetURL: targetURL)
+                      matchesTarget(Self.extractImageURLString(from: spaceDisplayEntry))
                 else {
                     return false
                 }
@@ -202,7 +217,7 @@ struct IndexPlistStore: Sendable {
                 if spaceDisplays.count == 1,
                    assignments.count == 1,
                    let defaultEntry = space["Default"] as? NSDictionary,
-                   !Self.urlsMatch(Self.extractImageURLString(from: defaultEntry), targetURL: targetURL)
+                   !matchesTarget(Self.extractImageURLString(from: defaultEntry))
                 {
                     return false
                 }
@@ -221,14 +236,14 @@ struct IndexPlistStore: Sendable {
         return true
     }
 
-    private func loadRootDictionary() throws -> NSMutableDictionary {
-        guard FileManager.default.fileExists(atPath: plistURL.path) else {
-            throw IndexPlistStoreError.plistNotFound(plistURL)
-        }
-
+    private func loadRootDictionary() throws -> (root: NSMutableDictionary, rawData: Data) {
         let data: Data
         do {
             data = try Data(contentsOf: plistURL)
+        } catch let error as NSError
+            where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError
+        {
+            throw IndexPlistStoreError.plistNotFound(plistURL)
         } catch {
             throw IndexPlistStoreError.unreadablePlist(plistURL)
         }
@@ -244,17 +259,17 @@ struct IndexPlistStore: Sendable {
             throw IndexPlistStoreError.unreadablePlist(plistURL)
         }
 
-        return root
+        return (root, data)
     }
 
-    private func createOneTimeBackupIfNeeded() {
+    private func createOneTimeBackupIfNeeded(rawData: Data) {
         guard !hasBackup else { return }
         let fm = FileManager.default
         try? fm.createDirectory(
             at: backupURL.deletingLastPathComponent(),
             withIntermediateDirectories: true
         )
-        try? fm.copyItem(at: plistURL, to: backupURL)
+        try? rawData.write(to: backupURL, options: .atomic)
     }
 
     private static func setDesktop(
@@ -333,10 +348,7 @@ struct IndexPlistStore: Sendable {
         return copy
     }
 
-    private static func makeDesktopDictionary(
-        for targetURL: URL,
-        timestamp: Date
-    ) throws -> NSMutableDictionary {
+    private static func makeImageConfigData(for targetURL: URL) throws -> Data {
         let configPayload: [String: Any] = [
             "type": "imageFile",
             "url": [
@@ -344,12 +356,17 @@ struct IndexPlistStore: Sendable {
             ],
         ]
 
-        let configData = try PropertyListSerialization.data(
+        return try PropertyListSerialization.data(
             fromPropertyList: configPayload,
             format: .binary,
             options: 0
         )
+    }
 
+    private static func makeDesktopDictionary(
+        configData: Data,
+        timestamp: Date
+    ) -> NSMutableDictionary {
         let choice: NSMutableDictionary = [
             "Configuration": configData,
             "Files": NSMutableArray(),
@@ -401,15 +418,30 @@ struct IndexPlistStore: Sendable {
         return relative
     }
 
-    private static func urlsMatch(_ extractedURLString: String?, targetURL: URL) -> Bool {
+    private static func urlsMatch(
+        _ extractedURLString: String?,
+        targetAbsoluteString: String,
+        targetStandardized: URL,
+        targetURL: URL,
+        resolvedTargetCache: inout URL?
+    ) -> Bool {
         guard let extractedURLString else { return false }
-        if extractedURLString == targetURL.absoluteString {
+        if extractedURLString == targetAbsoluteString {
             return true
         }
         guard let extractedURL = URL(string: extractedURLString) else {
             return false
         }
-        return extractedURL.resolvingSymlinksInPath().standardizedFileURL
-            == targetURL.resolvingSymlinksInPath().standardizedFileURL
+        if extractedURL.standardizedFileURL == targetStandardized {
+            return true
+        }
+        let resolvedTarget: URL
+        if let cached = resolvedTargetCache {
+            resolvedTarget = cached
+        } else {
+            resolvedTarget = targetURL.resolvingSymlinksInPath().standardizedFileURL
+            resolvedTargetCache = resolvedTarget
+        }
+        return extractedURL.resolvingSymlinksInPath().standardizedFileURL == resolvedTarget
     }
 }

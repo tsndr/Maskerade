@@ -114,6 +114,8 @@ final class UpdateManager {
     private let cleanup = UpdateCleanupState()
     private var hasStarted = false
     private var isChecking = false
+    private var hasResolvedAppIdentity = false
+    private var cachedAppIdentity: UpdateIdentity?
     private var dismissedVersion: SemanticVersion?
     private var lastCheckDate: Date?
 
@@ -176,7 +178,7 @@ final class UpdateManager {
             installer.pruneStaleStagingDirectories()
         }
 
-        guard canCheckInCurrentEnvironment else { return }
+        guard hasBasicUpdateEligibility else { return }
 
         let wakeToken = workspaceCenter.addObserver(
             forName: NSWorkspace.didWakeNotification,
@@ -206,7 +208,7 @@ final class UpdateManager {
     }
 
     func checkIfInvokedIntervalElapsed() {
-        guard hasStarted, canCheckInCurrentEnvironment else { return }
+        guard hasStarted else { return }
         checkIfIntervalElapsed(invokedInterval)
     }
 
@@ -244,7 +246,7 @@ final class UpdateManager {
 
         let expectedIdentity: UpdateIdentity
         if enforceSigningIdentity {
-            guard let identity = verifier.currentAppIdentity() else {
+            guard let identity = currentCachedOrResolvedIdentity() else {
                 state = .failed(
                     message: "Automatic installation requires a Developer ID signed build.",
                     fallbackURL: manifest.releaseNotesURL
@@ -253,7 +255,7 @@ final class UpdateManager {
             }
             expectedIdentity = identity
         } else {
-            expectedIdentity = verifier.currentAppIdentity()
+            expectedIdentity = currentCachedOrResolvedIdentity()
                 ?? UpdateIdentity(bundleIdentifier: "dev.tsndr.maskerade", teamIdentifier: "0000000000")
         }
 
@@ -332,14 +334,24 @@ final class UpdateManager {
     }
 
     func performCheckNow() async {
-        guard canCheckInCurrentEnvironment, !isChecking, !state.isBusy else { return }
+        guard hasBasicUpdateEligibility, !isChecking, !state.isBusy else { return }
         guard let currentVersion = currentVersionProvider() else { return }
 
         isChecking = true
+        defer { isChecking = false }
+
+        if enforceSigningIdentity {
+            let identity = await resolveAppIdentityIfNeeded()
+            guard !Task.isCancelled else { return }
+            guard identity != nil else {
+                cleanup.cancelAll()
+                return
+            }
+        }
+
         let checkTime = now()
         lastCheckDate = checkTime
         userDefaults.set(checkTime, forKey: Self.lastCheckDateKey)
-        defer { isChecking = false }
 
         do {
             let manifest = try await fetcher.fetchManifest()
@@ -384,21 +396,42 @@ final class UpdateManager {
         return false
     }
 
-    private var canCheckInCurrentEnvironment: Bool {
+    private var hasBasicUpdateEligibility: Bool {
         guard autoUpdateEnabledProvider() else {
             return false
         }
         guard let currentVersion = currentVersionProvider(), !currentVersion.isPlaceholder else {
             return false
         }
-        if enforceSigningIdentity, verifier.currentAppIdentity() == nil {
+        if enforceSigningIdentity, hasResolvedAppIdentity, cachedAppIdentity == nil {
             return false
         }
         return true
     }
 
+    private func resolveAppIdentityIfNeeded() async -> UpdateIdentity? {
+        if hasResolvedAppIdentity {
+            return cachedAppIdentity
+        }
+        let verifier = self.verifier
+        let identity = await Task.detached(priority: .utility) {
+            verifier.currentAppIdentity()
+        }.value
+        cachedAppIdentity = identity
+        hasResolvedAppIdentity = true
+        return identity
+    }
+
+    private func currentCachedOrResolvedIdentity() -> UpdateIdentity? {
+        if !hasResolvedAppIdentity {
+            cachedAppIdentity = verifier.currentAppIdentity()
+            hasResolvedAppIdentity = true
+        }
+        return cachedAppIdentity
+    }
+
     private func checkIfIntervalElapsed(_ interval: TimeInterval) {
-        guard canCheckInCurrentEnvironment, !isChecking, !state.isBusy else { return }
+        guard !isChecking, !state.isBusy, hasBasicUpdateEligibility else { return }
         if let lastCheckDate {
             let elapsed = now().timeIntervalSince(lastCheckDate)
             if elapsed >= 0 && elapsed < interval {
