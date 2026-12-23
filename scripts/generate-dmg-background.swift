@@ -7,7 +7,9 @@ import UniformTypeIdentifiers
 
 let canvasWidthPt: CGFloat = 600
 let canvasHeightPt: CGFloat = 400
+let topBarHeightPt: CGFloat = 24
 let iconCenterYFromTopPt: CGFloat = 228
+let labelCenterYFromTopPt: CGFloat = 302.5
 let leftIconCenterXPt: CGFloat = 165
 let rightIconCenterXPt: CGFloat = 435
 
@@ -118,6 +120,182 @@ func makeContinuousTopRoundedPath(in rect: CGRect, topRadius: CGFloat) -> CGPath
     return path
 }
 
+func drawMenuBarIcons(in ctx: CGContext, width: CGFloat, canvasHeight: CGFloat, barHeight: CGFloat) {
+    let centerY = canvasHeight - barHeight / 2.0
+
+    ctx.saveGState()
+
+    // Left: macOS menu bar items matching Resources/AppIcon.icon/Assets/menubar.svg.
+    let leftPills: [(x: CGFloat, w: CGFloat, h: CGFloat, alpha: CGFloat)] = [
+        (18, 34, 4.8, 0.84),
+        (61, 23, 4.0, 0.44),
+        (93, 19, 4.0, 0.44),
+    ]
+    for pill in leftPills {
+        let rect = CGRect(x: pill.x, y: centerY - pill.h / 2.0, width: pill.w, height: pill.h)
+        let path = CGPath(roundedRect: rect, cornerWidth: pill.h / 2.0, cornerHeight: pill.h / 2.0, transform: nil)
+        ctx.setFillColor(color(255, 255, 255, pill.alpha))
+        ctx.addPath(path)
+        ctx.fillPath()
+    }
+
+    // Right: Control Center, Wi-Fi, Battery matching menubar.svg.
+    let rightMargin: CGFloat = 18
+
+    // Control Center (two stacked toggle pills).
+    let ccWidth: CGFloat = 13.0
+    let ccPillHeight: CGFloat = 4.6
+    let ccGap: CGFloat = 1.6
+    let ccX = width - rightMargin - ccWidth
+    let ccTopY = centerY + ccGap / 2.0
+    let ccBottomY = centerY - ccGap / 2.0 - ccPillHeight
+    let ccKnobRadius: CGFloat = 1.85
+
+    for trackY in [ccTopY, ccBottomY] {
+        let trackRect = CGRect(x: ccX, y: trackY, width: ccWidth, height: ccPillHeight)
+        let trackPath = CGPath(roundedRect: trackRect, cornerWidth: ccPillHeight / 2.0, cornerHeight: ccPillHeight / 2.0, transform: nil)
+        ctx.setFillColor(color(255, 255, 255, 0.34))
+        ctx.addPath(trackPath)
+        ctx.fillPath()
+    }
+    ctx.setFillColor(color(255, 255, 255, 0.90))
+    let topKnobCenter = CGPoint(x: ccX + ccPillHeight / 2.0, y: ccTopY + ccPillHeight / 2.0)
+    ctx.fillEllipse(in: CGRect(
+        x: topKnobCenter.x - ccKnobRadius,
+        y: topKnobCenter.y - ccKnobRadius,
+        width: ccKnobRadius * 2,
+        height: ccKnobRadius * 2
+    ))
+    let bottomKnobCenter = CGPoint(x: ccX + ccWidth - ccPillHeight / 2.0, y: ccBottomY + ccPillHeight / 2.0)
+    ctx.fillEllipse(in: CGRect(
+        x: bottomKnobCenter.x - ccKnobRadius,
+        y: bottomKnobCenter.y - ccKnobRadius,
+        width: ccKnobRadius * 2,
+        height: ccKnobRadius * 2
+    ))
+
+    // Wi-Fi (two concentric arcs and base dot).
+    let wifiCenterX = ccX - 15.5
+    let wifiBaseY = centerY - 3.9
+    let dotRadius: CGFloat = 1.45
+    ctx.setFillColor(color(255, 255, 255, 0.90))
+    ctx.fillEllipse(in: CGRect(
+        x: wifiCenterX - dotRadius,
+        y: wifiBaseY - dotRadius,
+        width: dotRadius * 2,
+        height: dotRadius * 2
+    ))
+
+    ctx.setStrokeColor(color(255, 255, 255, 0.86))
+    ctx.setLineWidth(1.65)
+    ctx.setLineCap(.round)
+    for (radius, halfSpanDeg) in [(4.8 as CGFloat, 44.0 as CGFloat), (8.2 as CGFloat, 44.0 as CGFloat)] {
+        let startAngle = (90.0 - halfSpanDeg) * .pi / 180.0
+        let endAngle = (90.0 + halfSpanDeg) * .pi / 180.0
+        ctx.addArc(
+            center: CGPoint(x: wifiCenterX, y: wifiBaseY),
+            radius: radius,
+            startAngle: startAngle,
+            endAngle: endAngle,
+            clockwise: false
+        )
+        ctx.strokePath()
+    }
+
+    // Battery (rounded outline, charge fill, terminal nub).
+    let batteryWidth: CGFloat = 18.5
+    let batteryHeight: CGFloat = 10.0
+    let nubWidth: CGFloat = 1.6
+    let nubHeight: CGFloat = 4.0
+    let nubGap: CGFloat = 1.2
+    let batteryX = wifiCenterX - 16.5 - nubWidth - nubGap - batteryWidth
+    let batteryY = centerY - batteryHeight / 2.0
+
+    let batteryBody = CGRect(x: batteryX, y: batteryY, width: batteryWidth, height: batteryHeight)
+    let batteryPath = CGPath(roundedRect: batteryBody, cornerWidth: 2.6, cornerHeight: 2.6, transform: nil)
+    ctx.setStrokeColor(color(255, 255, 255, 0.64))
+    ctx.setLineWidth(1.4)
+    ctx.addPath(batteryPath)
+    ctx.strokePath()
+
+    let fillRect = CGRect(x: batteryX + 2.5, y: centerY - 2.6, width: 12.6, height: 5.2)
+    let fillPath = CGPath(roundedRect: fillRect, cornerWidth: 1.2, cornerHeight: 1.2, transform: nil)
+    ctx.setFillColor(color(255, 255, 255, 0.90))
+    ctx.addPath(fillPath)
+    ctx.fillPath()
+
+    let nubRect = CGRect(
+        x: batteryX + batteryWidth + nubGap,
+        y: centerY - nubHeight / 2.0,
+        width: nubWidth,
+        height: nubHeight
+    )
+    let nubPath = CGPath(roundedRect: nubRect, cornerWidth: nubWidth / 2.0, cornerHeight: nubWidth / 2.0, transform: nil)
+    ctx.setFillColor(color(255, 255, 255, 0.54))
+    ctx.addPath(nubPath)
+    ctx.fillPath()
+
+    ctx.restoreGState()
+}
+
+func drawLabelPill(
+    in ctx: CGContext,
+    centerX: CGFloat,
+    centerY: CGFloat,
+    width: CGFloat = 114,
+    height: CGFloat = 22
+) {
+    let space = CGColorSpace(name: CGColorSpace.sRGB)!
+    let rect = CGRect(
+        x: centerX - width / 2.0,
+        y: centerY - height / 2.0,
+        width: width,
+        height: height
+    )
+    let radius = height / 2.0
+    let pillPath = CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil)
+
+    // Render shadow via a transparency layer so the frosted pill fill is only composited once.
+    ctx.saveGState()
+    ctx.setShadow(offset: CGSize(width: 0, height: -2), blur: 10, color: color(0, 0, 0, 0.34))
+    ctx.beginTransparencyLayer(auxiliaryInfo: nil)
+
+    ctx.saveGState()
+    ctx.addPath(pillPath)
+    ctx.clip()
+    if let pillGradient = CGGradient(
+        colorsSpace: space,
+        colors: [
+            color(228, 232, 246, 0.78),
+            color(202, 208, 228, 0.70),
+        ] as CFArray,
+        locations: [0.0, 1.0]
+    ) {
+        ctx.drawLinearGradient(
+            pillGradient,
+            start: CGPoint(x: centerX, y: rect.maxY),
+            end: CGPoint(x: centerX, y: rect.minY),
+            options: []
+        )
+    }
+    ctx.restoreGState()
+
+    let insetRect = rect.insetBy(dx: 0.5, dy: 0.5)
+    let borderPath = CGPath(
+        roundedRect: insetRect,
+        cornerWidth: insetRect.height / 2.0,
+        cornerHeight: insetRect.height / 2.0,
+        transform: nil
+    )
+    ctx.setStrokeColor(color(255, 255, 255, 0.36))
+    ctx.setLineWidth(1.0)
+    ctx.addPath(borderPath)
+    ctx.strokePath()
+
+    ctx.endTransparencyLayer()
+    ctx.restoreGState()
+}
+
 func renderBackground(scale: CGFloat) -> CGImage {
     let pixelWidth = Int((canvasWidthPt * scale).rounded())
     let pixelHeight = Int((canvasHeightPt * scale).rounded())
@@ -148,7 +326,7 @@ func renderBackground(scale: CGFloat) -> CGImage {
     ctx.setFillColor(color(0, 0, 0, 1))
     ctx.fill(fullRect)
 
-    let topBarHeight: CGFloat = 12
+    let topBarHeight = topBarHeightPt
     let innerRect = CGRect(x: 0, y: 0, width: canvasWidthPt, height: canvasHeightPt - topBarHeight)
     let innerPath = makeContinuousTopRoundedPath(in: innerRect, topRadius: 16.3)
 
@@ -277,6 +455,11 @@ func renderBackground(scale: CGFloat) -> CGImage {
         outerColor: color(148, 163, 184, 0.0)
     )
 
+    // Subtle frosted light pills behind Finder's forced-black icon labels.
+    let labelCenterY = canvasHeightPt - labelCenterYFromTopPt
+    drawLabelPill(in: ctx, centerX: leftIconCenterXPt, centerY: labelCenterY)
+    drawLabelPill(in: ctx, centerX: rightIconCenterXPt, centerY: labelCenterY)
+
     // Subtle top-only specular highlight along the masked screen curve (fading down the sides).
     ctx.saveGState()
     let strokedTopEdge = innerPath.copy(
@@ -307,6 +490,8 @@ func renderBackground(scale: CGFloat) -> CGImage {
 
     ctx.restoreGState()
 
+    drawMenuBarIcons(in: ctx, width: canvasWidthPt, canvasHeight: canvasHeightPt, barHeight: topBarHeight)
+
     // Title and subtitle using AppKit/CoreText for native SF Pro rendering.
     let nsContext = NSGraphicsContext(cgContext: ctx, flipped: false)
     NSGraphicsContext.saveGraphicsState()
@@ -322,7 +507,7 @@ func renderBackground(scale: CGFloat) -> CGImage {
     let titleSize = titleString.size()
     let titleRect = CGRect(
         x: (canvasWidthPt - titleSize.width) / 2.0,
-        y: canvasHeightPt - 46 - titleSize.height,
+        y: canvasHeightPt - 54 - titleSize.height,
         width: titleSize.width,
         height: titleSize.height
     )
@@ -341,7 +526,7 @@ func renderBackground(scale: CGFloat) -> CGImage {
     let subtitleSize = subtitleString.size()
     let subtitleRect = CGRect(
         x: (canvasWidthPt - subtitleSize.width) / 2.0,
-        y: canvasHeightPt - 88 - subtitleSize.height,
+        y: canvasHeightPt - 95 - subtitleSize.height,
         width: subtitleSize.width,
         height: subtitleSize.height
     )

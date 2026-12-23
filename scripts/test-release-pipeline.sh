@@ -5,6 +5,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 RENDER_CASK="${ROOT_DIR}/scripts/render-cask.sh"
 RELEASE_SCRIPT="${ROOT_DIR}/scripts/release.sh"
+BG_GENERATOR="${ROOT_DIR}/scripts/generate-dmg-background.swift"
 DSSTORE_GENERATOR="${ROOT_DIR}/scripts/generate-dmg-dsstore.swift"
 PROJECT_YML="${ROOT_DIR}/project.yml"
 
@@ -484,6 +485,71 @@ run_release_guard_tests() {
     fail "release.sh does not depend on Finder AppleScript automation" "found osascript or Finder automation in release.sh"
   else
     pass "release.sh does not depend on Finder AppleScript automation"
+  fi
+
+  if [[ -x "$BG_GENERATOR" ]]; then
+    pass "generate-dmg-background.swift exists and is executable"
+    local bg_preview="${TMP_DIR}/dmg-bg-preview.png"
+    local bg_tiff="${TMP_DIR}/dmg-bg.tiff"
+    assert_succeeds "generate-dmg-background.swift renders background tiff and preview png" \
+      swift -module-cache-path "${TMP_DIR}/swift-module-cache" "$BG_GENERATOR" \
+        --output "$bg_tiff" --preview-png "$bg_preview"
+    assert_succeeds "DMG background includes menu bar icons and light label pills" \
+      swift -module-cache-path "${TMP_DIR}/swift-module-cache" -e '
+import CoreGraphics
+import Foundation
+import ImageIO
+
+let url = URL(fileURLWithPath: CommandLine.arguments[1])
+guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+      let img = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+    fputs("failed to load preview image\n", stderr); exit(1)
+}
+let w = img.width, h = img.height
+guard w == 1200 && h == 800 else {
+    fputs("unexpected dimensions: \(w)x\(h)\n", stderr); exit(1)
+}
+var data = [UInt8](repeating: 0, count: w * h * 4)
+let cs = CGColorSpaceCreateDeviceRGB()
+guard let ctx = CGContext(
+    data: &data, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+    space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+) else { exit(1) }
+ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
+
+func px(_ x: Int, _ y: Int) -> (Int, Int, Int) {
+    let i = (y * w + x) * 4
+    return (Int(data[i]), Int(data[i + 1]), Int(data[i + 2]))
+}
+
+// Verify pure-black menu bar contains bright left and right icons (2x: y=0..<48).
+var leftBright = 0, rightBright = 0
+for y in 4..<44 {
+    for x in 20..<260 {
+        let (r, g, b) = px(x, y)
+        if r > 180 && g > 180 && b > 180 { leftBright += 1 }
+    }
+    for x in 960..<1180 {
+        let (r, g, b) = px(x, y)
+        if r > 180 && g > 180 && b > 180 { rightBright += 1 }
+    }
+}
+guard leftBright > 100 && rightBright > 100 else {
+    fputs("missing menu bar icons (leftBright=\(leftBright), rightBright=\(rightBright))\n", stderr)
+    exit(1)
+}
+
+// Verify light label pills at both icon label centers (165, 302.5) and (435, 302.5) @2x.
+for centerX in [330, 870] {
+    let (r, g, b) = px(centerX, 605)
+    guard r > 150 && g > 150 && b > 160 else {
+        fputs("expected light label pill at (\(centerX), 605), got (\(r),\(g),\(b))\n", stderr)
+        exit(1)
+    }
+}
+' "$bg_preview"
+  else
+    fail "generate-dmg-background.swift exists and is executable" "missing or not executable: ${BG_GENERATOR}"
   fi
 
   if [[ -x "$DSSTORE_GENERATOR" ]]; then
