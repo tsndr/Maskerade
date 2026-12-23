@@ -235,7 +235,14 @@ require_cmd codesign
 require_cmd ditto
 require_cmd hdiutil
 require_cmd shasum
+require_cmd swift
+require_cmd tiffutil
+require_cmd osascript
+require_cmd chflags
 [[ -x /usr/libexec/PlistBuddy ]] || die "/usr/libexec/PlistBuddy not found"
+
+DMG_BG_GENERATOR="${SCRIPT_DIR}/generate-dmg-background.swift"
+[[ -f "$DMG_BG_GENERATOR" ]] || die "DMG background generator not found at $DMG_BG_GENERATOR"
 
 if [[ "$SIGNING_MODE" == "developer-id" && "$SKIP_NOTARIZE" -ne 1 ]]; then
   require_cmd xcrun
@@ -246,8 +253,26 @@ fi
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/maskerade-release.XXXXXX")"
 DERIVED_DATA="${WORK_DIR}/DerivedData"
 STAGING_DIR="${WORK_DIR}/dmg-staging"
+MOUNT_DEVICE=""
+
+detach_dmg() {
+  local target="$1"
+  [[ -n "$target" ]] || return 0
+  local attempt
+  for attempt in 1 2 3 4 5; do
+    if hdiutil detach "$target" -quiet 2>/dev/null; then
+      return 0
+    fi
+    sleep 1
+  done
+  hdiutil detach -force "$target" -quiet 2>/dev/null || true
+}
 
 cleanup() {
+  if [[ -n "${MOUNT_DEVICE:-}" ]]; then
+    detach_dmg "$MOUNT_DEVICE"
+    MOUNT_DEVICE=""
+  fi
   if [[ -n "${WORK_DIR:-}" && -d "$WORK_DIR" ]]; then
     rm -rf "$WORK_DIR"
   fi
@@ -362,22 +387,94 @@ if [[ "$SIGNING_MODE" == "developer-id" ]]; then
   fi
 fi
 
-echo "==> Creating DMG"
-mkdir -p "$STAGING_DIR" "$OUTPUT_DIR"
+echo "==> Creating styled DMG"
+mkdir -p "${STAGING_DIR}/.background" "$OUTPUT_DIR"
 OUTPUT_DIR="$(cd "$OUTPUT_DIR" && pwd)"
 
 ditto "$APP_PATH" "${STAGING_DIR}/Maskerade.app"
 ln -s /Applications "${STAGING_DIR}/Applications"
 
+echo "==> Generating DMG background"
+swift -module-cache-path "${WORK_DIR}/swift-module-cache" \
+  "$DMG_BG_GENERATOR" \
+  --output "${STAGING_DIR}/.background/background.tiff"
+
 DMG_NAME="Maskerade-${VERSION}.dmg"
 DMG_PATH="${OUTPUT_DIR}/${DMG_NAME}"
+RW_DMG_PATH="${WORK_DIR}/Maskerade-${VERSION}-rw.dmg"
+MOUNT_ROOT="${WORK_DIR}/dmg-mount"
+mkdir -p "$MOUNT_ROOT"
+
+STAGING_KB="$(du -sk "$STAGING_DIR" | awk '{print $1}')"
+RW_DMG_SIZE_KB=$(( STAGING_KB + 32768 ))
 
 hdiutil create \
   -volname "Maskerade" \
   -srcfolder "$STAGING_DIR" \
+  -fs HFS+ \
+  -fsargs "-c c=64,a=16,e=16" \
+  -size "${RW_DMG_SIZE_KB}k" \
   -ov \
+  -format UDRW \
+  "$RW_DMG_PATH"
+
+ATTACH_OUTPUT="$(hdiutil attach -readwrite -noverify -noautoopen -mountroot "$MOUNT_ROOT" "$RW_DMG_PATH")"
+MOUNT_DEVICE="$(printf '%s\n' "$ATTACH_OUTPUT" | awk -F'\t' '$3 != "" { print $1; exit }' | sed 's/[[:space:]]*$//')"
+MOUNT_POINT="$(printf '%s\n' "$ATTACH_OUTPUT" | awk -F'\t' '$3 != "" { print $3; exit }')"
+
+[[ -n "$MOUNT_DEVICE" && -n "$MOUNT_POINT" && -d "$MOUNT_POINT" ]] \
+  || die "failed to mount writable DMG (output: ${ATTACH_OUTPUT})"
+
+chflags hidden "${MOUNT_POINT}/.background"
+
+echo "==> Configuring DMG Finder window layout"
+osascript - "$MOUNT_POINT" <<'APPLESCRIPT'
+on run argv
+  set mountPath to item 1 of argv
+  set targetFolder to POSIX file mountPath as alias
+  set bgFile to POSIX file (mountPath & "/.background/background.tiff") as alias
+
+  tell application "Finder"
+    open targetFolder
+    set win to container window of targetFolder
+    set current view of win to icon view
+    set toolbar visible of win to false
+    set statusbar visible of win to false
+    set the bounds of win to {200, 140, 800, 568}
+    set viewOptions to the icon view options of win
+    set arrangement of viewOptions to not arranged
+    set icon size of viewOptions to 112
+    set text size of viewOptions to 13
+    set background picture of viewOptions to bgFile
+    set position of item "Maskerade.app" of targetFolder to {165, 228}
+    set position of item "Applications" of targetFolder to {435, 228}
+    close win
+    open targetFolder
+    update targetFolder without registering applications
+    delay 1
+    close container window of targetFolder
+  end tell
+end run
+APPLESCRIPT
+
+for _ in 1 2 3 4 5; do
+  [[ -f "${MOUNT_POINT}/.DS_Store" ]] && break
+  sleep 0.5
+done
+[[ -f "${MOUNT_POINT}/.DS_Store" ]] || die "Finder did not write .DS_Store for DMG layout"
+
+rm -rf "${MOUNT_POINT}/.fseventsd" 2>/dev/null || true
+sync
+detach_dmg "$MOUNT_DEVICE"
+MOUNT_DEVICE=""
+
+hdiutil convert "$RW_DMG_PATH" \
   -format UDZO \
-  "$DMG_PATH"
+  -imagekey zlib-level=9 \
+  -ov \
+  -o "$DMG_PATH"
+
+rm -f "$RW_DMG_PATH"
 
 if [[ "$SIGNING_MODE" == "developer-id" ]]; then
   echo "==> Signing DMG"
