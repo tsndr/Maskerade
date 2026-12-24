@@ -28,15 +28,16 @@ jobs:
     timeout-minutes: 45
     runs-on: [self-hosted, macOS, ARM64]
     permissions:
-      contents: write
+      contents: read
     outputs:
       version: ${{ steps.meta.outputs.version }}
       sha256: ${{ steps.build.outputs.sha256 }}
       dry_run: ${{ steps.meta.outputs.dry_run }}
-      published: ${{ steps.publish.outputs.published || 'false' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Resolve release metadata
         id: meta
@@ -89,6 +90,19 @@ jobs:
             exit 1
           fi
 
+          if [[ "$EVENT_NAME" != "push" && "$IS_DRY_RUN" == "false" ]]; then
+            TAG="v${VERSION}"
+            rc=0
+            git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1 || rc=$?
+            if [[ "$rc" -eq 0 ]]; then
+              echo "::error::Tag '${TAG}' already exists on origin; refusing to publish duplicate release."
+              exit 1
+            elif [[ "$rc" -ne 2 ]]; then
+              echo "::error::Failed to verify whether tag '${TAG}' exists on origin (git ls-remote exited with ${rc})."
+              exit 1
+            fi
+          fi
+
           {
             echo "version=${VERSION}"
             echo "build_number=${RUN_NUMBER}"
@@ -98,36 +112,7 @@ jobs:
           echo "Resolved release: version=${VERSION} build_number=${RUN_NUMBER} dry_run=${IS_DRY_RUN}"
 
       - name: Configure environment and tools
-        run: |
-          set -euo pipefail
-          for dir in /usr/local/bin /opt/homebrew/bin; do
-            if [[ -d "$dir" ]]; then
-              echo "$dir" >> "$GITHUB_PATH"
-              export PATH="${dir}:${PATH}"
-            fi
-          done
-          if [[ -z "${DEVELOPER_DIR:-}" ]]; then
-            ACTIVE_DEV_DIR="$(xcode-select -p 2>/dev/null || true)"
-            if [[ ! -x "${ACTIVE_DEV_DIR}/usr/bin/xcodebuild" ]]; then
-              if [[ -d "/Applications/Xcode.app/Contents/Developer" ]]; then
-                echo "DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer" >> "$GITHUB_ENV"
-              else
-                XCODE_APP="$(find /Applications -maxdepth 1 -name 'Xcode*.app' -type d | sort -V | tail -n 1)"
-                if [[ -n "$XCODE_APP" && -d "${XCODE_APP}/Contents/Developer" ]]; then
-                  echo "DEVELOPER_DIR=${XCODE_APP}/Contents/Developer" >> "$GITHUB_ENV"
-                else
-                  echo "::error::Xcode is not selected (active: '${ACTIVE_DEV_DIR}') and no /Applications/Xcode*.app was found."
-                  exit 1
-                fi
-              fi
-            fi
-          fi
-          if ! command -v xcodegen >/dev/null 2>&1; then
-            HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
-          fi
-          if ! command -v gh >/dev/null 2>&1; then
-            HOMEBREW_NO_AUTO_UPDATE=1 brew install gh
-          fi
+        uses: ./.github/actions/setup-macos-env
 
       - name: Run unit tests and pipeline tests
         run: |
@@ -147,6 +132,7 @@ jobs:
           APP_STORE_CONNECT_API_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
         run: |
           set -euo pipefail
+          umask 077
 
           if [[ "$IS_DRY_RUN" == "false" ]]; then
             MISSING=()
@@ -174,10 +160,10 @@ jobs:
             fi
           fi
 
-          KEYCHAIN_PATH="${RUNNER_TEMP}/build.keychain-db"
-          SAVED_KEYCHAINS_FILE="${RUNNER_TEMP}/saved-keychains.txt"
+          KEYCHAIN_PATH="${RUNNER_TEMP}/build-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.keychain-db"
+          SAVED_KEYCHAINS_FILE="${RUNNER_TEMP}/saved-keychains-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.txt"
           KEYCHAIN_PASSWORD="$(openssl rand -base64 32)"
-          CERT_PATH="${RUNNER_TEMP}/developer-id.p12"
+          CERT_PATH="${RUNNER_TEMP}/developer-id-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.p12"
           trap 'rm -f "$CERT_PATH"' EXIT
 
           : > "$SAVED_KEYCHAINS_FILE"
@@ -206,7 +192,7 @@ jobs:
 
           API_KEY_PATH=""
           if [[ -n "$APP_STORE_CONNECT_API_KEY_BASE64" ]]; then
-            API_KEY_PATH="${RUNNER_TEMP}/AuthKey.p8"
+            API_KEY_PATH="${RUNNER_TEMP}/AuthKey-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.p8"
             printf '%s' "$APP_STORE_CONNECT_API_KEY_BASE64" | base64 --decode > "$API_KEY_PATH"
             chmod 600 "$API_KEY_PATH"
           fi
@@ -271,7 +257,11 @@ jobs:
       - name: Clean up temporary keychain and API key
         if: always()
         run: |
-          SAVED_KEYCHAINS_FILE="${RUNNER_TEMP}/saved-keychains.txt"
+          KEYCHAIN_PATH="${RUNNER_TEMP}/build-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.keychain-db"
+          SAVED_KEYCHAINS_FILE="${RUNNER_TEMP}/saved-keychains-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.txt"
+          CERT_PATH="${RUNNER_TEMP}/developer-id-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.p12"
+          API_KEY_PATH="${RUNNER_TEMP}/AuthKey-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.p8"
+
           if [[ -f "$SAVED_KEYCHAINS_FILE" ]]; then
             RESTORE_KEYCHAINS=()
             while IFS= read -r kc; do
@@ -279,35 +269,61 @@ jobs:
             done < "$SAVED_KEYCHAINS_FILE"
             if [[ "${#RESTORE_KEYCHAINS[@]}" -gt 0 ]]; then
               security list-keychains -d user -s "${RESTORE_KEYCHAINS[@]}" || true
+            elif [[ -f "${HOME}/Library/Keychains/login.keychain-db" ]]; then
+              security list-keychains -d user -s "${HOME}/Library/Keychains/login.keychain-db" || true
             fi
           fi
-          security delete-keychain "${RUNNER_TEMP}/build.keychain-db" 2>/dev/null || true
-          rm -f "${RUNNER_TEMP}/build.keychain-db" "${RUNNER_TEMP}/AuthKey.p8" "${RUNNER_TEMP}/developer-id.p12" "$SAVED_KEYCHAINS_FILE"
+          security delete-keychain "$KEYCHAIN_PATH" 2>/dev/null || true
+          rm -f "$KEYCHAIN_PATH" "$API_KEY_PATH" "$CERT_PATH" "$SAVED_KEYCHAINS_FILE"
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: maskerade-${{ steps.meta.outputs.version }}
           path: |
-            build/release/Maskerade-*.dmg
-            build/release/Maskerade-*.dmg.sha256
+            build/release/Maskerade-${{ steps.meta.outputs.version }}.dmg
+            build/release/Maskerade-${{ steps.meta.outputs.version }}.dmg.sha256
             build/release/update.json
             build/release/maskerade.rb
           if-no-files-found: error
 
+  publish:
+    timeout-minutes: 15
+    needs: release
+    if: needs.release.outputs.dry_run == 'false'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      published: ${{ steps.publish.outputs.published || 'false' }}
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: maskerade-${{ needs.release.outputs.version }}
+          path: release-artifacts
+
       - name: Publish GitHub Release
         id: publish
-        if: steps.meta.outputs.dry_run == 'false'
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.meta.outputs.version }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.release.outputs.version }}
+          EXPECTED_SHA256: ${{ needs.release.outputs.sha256 }}
         run: |
           set -euo pipefail
 
           TAG="v${VERSION}"
-          DMG="build/release/Maskerade-${VERSION}.dmg"
-          SHA="build/release/Maskerade-${VERSION}.dmg.sha256"
-          MANIFEST="build/release/update.json"
+          DMG="release-artifacts/Maskerade-${VERSION}.dmg"
+          SHA="release-artifacts/Maskerade-${VERSION}.dmg.sha256"
+          MANIFEST="release-artifacts/update.json"
+
+          (cd release-artifacts && shasum -a 256 -c "Maskerade-${VERSION}.dmg.sha256")
+          ACTUAL_SHA256="$(awk '{print $1; exit}' "$SHA")"
+          if [[ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]]; then
+            echo "::error::Artifact SHA-256 mismatch: expected '${EXPECTED_SHA256}', got '${ACTUAL_SHA256}'"
+            exit 1
+          fi
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "::error::GitHub Release '${TAG}' already exists; refusing to overwrite a published release."
@@ -323,11 +339,10 @@ jobs:
 
   bump-homebrew-cask:
     timeout-minutes: 15
-    needs: release
-    if: needs.release.outputs.published == 'true'
+    needs: [release, publish]
+    if: needs.publish.outputs.published == 'true'
     runs-on: [self-hosted, macOS, ARM64]
-    permissions:
-      contents: read
+    permissions: {}
     steps:
       - name: Bump Homebrew Cask
         env:
@@ -341,11 +356,15 @@ jobs:
 
           unset HOMEBREW_NO_AUTO_UPDATE
 
-          for dir in /usr/local/bin /opt/homebrew/bin; do
+          PATH_PREFIX=""
+          for dir in /opt/homebrew/bin /usr/local/bin; do
             if [[ -d "$dir" ]]; then
-              export PATH="${dir}:${PATH}"
+              PATH_PREFIX="${PATH_PREFIX:+${PATH_PREFIX}:}${dir}"
             fi
           done
+          if [[ -n "$PATH_PREFIX" ]]; then
+            export PATH="${PATH_PREFIX}:${PATH}"
+          fi
 
           if [[ -z "${HOMEBREW_GITHUB_API_TOKEN:-}" ]]; then
             echo "HOMEBREW_GITHUB_API_TOKEN is not set; skipping Homebrew Cask bump."
@@ -363,7 +382,7 @@ jobs:
           RELEASE_URL="https://github.com/tsndr/Maskerade/releases/download/v${VERSION}/Maskerade-${VERSION}.dmg"
           URL_READY=0
           for attempt in 1 2 3 4 5; do
-            if curl --fail --silent --show-error --location --head "$RELEASE_URL" >/dev/null; then
+            if curl --fail --silent --show-error --location --head --connect-timeout 10 --max-time 30 "$RELEASE_URL" >/dev/null; then
               URL_READY=1
               break
             fi

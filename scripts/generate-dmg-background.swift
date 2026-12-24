@@ -1,6 +1,6 @@
 #!/usr/bin/env swift
-import AppKit
 import CoreGraphics
+import CoreText
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
@@ -8,14 +8,68 @@ import UniformTypeIdentifiers
 let canvasWidthPt: CGFloat = 600
 let canvasHeightPt: CGFloat = 400
 let topBarHeightPt: CGFloat = 24
-let iconCenterYFromTopPt: CGFloat = 228
-let labelCenterYFromTopPt: CGFloat = 302.5
-let leftIconCenterXPt: CGFloat = 165
-let rightIconCenterXPt: CGFloat = 435
+let defaultIconCenterYFromTopPt: CGFloat = 228
+let defaultLabelOffsetFromIconYPt: CGFloat = 74.5
+let defaultLeftIconCenterXPt: CGFloat = 165
+let defaultRightIconCenterXPt: CGFloat = 435
+let sRGBSpace = CGColorSpace(name: CGColorSpace.sRGB)!
 
-func parseArguments() -> (outputPath: String, previewPNGPath: String?) {
+struct LayoutConfig {
+    let outputPath: String
+    let previewPNGPath: String?
+    let leftIconCenterXPt: CGFloat
+    let rightIconCenterXPt: CGFloat
+    let iconCenterYFromTopPt: CGFloat
+    let labelCenterYFromTopPt: CGFloat
+}
+
+enum GeneratorError: Error {
+    case usage(String)
+    case runtime(String)
+
+    var exitCode: Int32 {
+        switch self {
+        case .usage: return 2
+        case .runtime: return 1
+        }
+    }
+
+    var message: String {
+        switch self {
+        case .usage(let msg), .runtime(let msg): return msg
+        }
+    }
+}
+
+func usageText() -> String {
+    """
+    Usage: generate-dmg-background.swift --output <path.{tiff,tif,png}> [options]
+
+    Options:
+      -o, --output <path>       Output image path (.tiff, .tif, or .png)
+      --preview-png <path>      Optional 2x PNG preview output path
+      --left-icon-x <pt>        Left icon center X in points (default: 165)
+      --right-icon-x <pt>       Right icon center X in points (default: 435)
+      --icon-y <pt>             Icon center Y from top in points (default: 228)
+      --label-y <pt>            Label pill center Y from top in points (default: icon-y + 74.5)
+      -h, --help                Show this help message
+    """
+}
+
+func parseCoordinate(_ raw: String, flag: String, maxBound: CGFloat) throws -> CGFloat {
+    guard let value = Double(raw), value.isFinite, value > 0, CGFloat(value) < maxBound else {
+        throw GeneratorError.usage("\(flag) requires a finite number between 0 and \(Int(maxBound))")
+    }
+    return CGFloat(value)
+}
+
+func parseArguments() throws -> LayoutConfig? {
     var outputPath: String?
     var previewPNGPath: String?
+    var leftIconX = defaultLeftIconCenterXPt
+    var rightIconX = defaultRightIconCenterXPt
+    var iconY = defaultIconCenterYFromTopPt
+    var labelY: CGFloat?
 
     var index = 1
     let args = CommandLine.arguments
@@ -23,40 +77,120 @@ func parseArguments() -> (outputPath: String, previewPNGPath: String?) {
         switch args[index] {
         case "--output", "-o":
             index += 1
-            guard index < args.count else {
-                fputs("Error: --output requires a value\n", stderr)
-                exit(2)
+            guard index < args.count, !args[index].isEmpty else {
+                throw GeneratorError.usage("--output requires a non-empty value")
             }
             outputPath = args[index]
         case "--preview-png":
             index += 1
-            guard index < args.count else {
-                fputs("Error: --preview-png requires a value\n", stderr)
-                exit(2)
+            guard index < args.count, !args[index].isEmpty else {
+                throw GeneratorError.usage("--preview-png requires a non-empty value")
             }
             previewPNGPath = args[index]
+        case "--left-icon-x":
+            index += 1
+            guard index < args.count else {
+                throw GeneratorError.usage("--left-icon-x requires a value")
+            }
+            leftIconX = try parseCoordinate(args[index], flag: "--left-icon-x", maxBound: canvasWidthPt)
+        case "--right-icon-x":
+            index += 1
+            guard index < args.count else {
+                throw GeneratorError.usage("--right-icon-x requires a value")
+            }
+            rightIconX = try parseCoordinate(args[index], flag: "--right-icon-x", maxBound: canvasWidthPt)
+        case "--icon-y":
+            index += 1
+            guard index < args.count else {
+                throw GeneratorError.usage("--icon-y requires a value")
+            }
+            iconY = try parseCoordinate(args[index], flag: "--icon-y", maxBound: canvasHeightPt)
+        case "--label-y":
+            index += 1
+            guard index < args.count else {
+                throw GeneratorError.usage("--label-y requires a value")
+            }
+            labelY = try parseCoordinate(args[index], flag: "--label-y", maxBound: canvasHeightPt)
         case "-h", "--help":
-            print("Usage: generate-dmg-background.swift --output <path.tiff> [--preview-png <path.png>]")
-            exit(0)
+            print(usageText())
+            return nil
         default:
-            fputs("Error: unknown argument '\(args[index])'\n", stderr)
-            exit(2)
+            throw GeneratorError.usage("unknown argument '\(args[index])'")
         }
         index += 1
     }
 
-    guard let outputPath else {
-        fputs("Error: --output is required\n", stderr)
-        exit(2)
+    guard let outputPath, !outputPath.isEmpty else {
+        throw GeneratorError.usage("--output is required")
     }
-    return (outputPath, previewPNGPath)
+
+    let ext = URL(fileURLWithPath: outputPath).pathExtension.lowercased()
+    guard ext == "tiff" || ext == "tif" || ext == "png" else {
+        throw GeneratorError.usage("--output must have extension .tiff, .tif, or .png (got '.\(ext)')")
+    }
+
+    let resolvedLabelY = labelY ?? (iconY + defaultLabelOffsetFromIconYPt)
+    guard resolvedLabelY > 0 && resolvedLabelY < canvasHeightPt else {
+        throw GeneratorError.usage("resolved label Y (\(resolvedLabelY)) falls outside canvas height \(Int(canvasHeightPt))")
+    }
+
+    return LayoutConfig(
+        outputPath: outputPath,
+        previewPNGPath: previewPNGPath,
+        leftIconCenterXPt: leftIconX,
+        rightIconCenterXPt: rightIconX,
+        iconCenterYFromTopPt: iconY,
+        labelCenterYFromTopPt: resolvedLabelY
+    )
 }
 
 func color(_ red: CGFloat, _ green: CGFloat, _ blue: CGFloat, _ alpha: CGFloat = 1.0) -> CGColor {
     CGColor(
-        colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!,
+        colorSpace: sRGBSpace,
         components: [red / 255.0, green / 255.0, blue / 255.0, alpha]
     )!
+}
+
+func makeSystemFont(size: CGFloat, weight: CGFloat) -> CTFont {
+    let base = CTFontCreateUIFontForLanguage(.system, size, nil)!
+    let baseDesc = CTFontCopyFontDescriptor(base)
+    let traits: [CFString: Any] = [kCTFontWeightTrait: weight]
+    let attrs: [CFString: Any] = [kCTFontTraitsAttribute: traits]
+    let desc = CTFontDescriptorCreateCopyWithAttributes(baseDesc, attrs as CFDictionary)
+    return CTFontCreateWithFontDescriptor(desc, size, nil)
+}
+
+func drawCenteredText(
+    in ctx: CGContext,
+    text: String,
+    fontSize: CGFloat,
+    weight: CGFloat,
+    textColor: CGColor,
+    kern: CGFloat,
+    topOffset: CGFloat
+) {
+    let font = makeSystemFont(size: fontSize, weight: weight)
+    let attrs: [NSAttributedString.Key: Any] = [
+        NSAttributedString.Key(kCTFontAttributeName as String): font,
+        NSAttributedString.Key(kCTForegroundColorAttributeName as String): textColor,
+        NSAttributedString.Key(kCTKernAttributeName as String): kern,
+    ]
+    let attrString = NSAttributedString(string: text, attributes: attrs)
+    let line = CTLineCreateWithAttributedString(attrString)
+
+    var ascent: CGFloat = 0
+    var descent: CGFloat = 0
+    var leading: CGFloat = 0
+    let width = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, &leading))
+
+    ctx.saveGState()
+    ctx.textMatrix = .identity
+    ctx.textPosition = CGPoint(
+        x: (canvasWidthPt - width) / 2.0,
+        y: canvasHeightPt - topOffset - ascent
+    )
+    CTLineDraw(line, ctx)
+    ctx.restoreGState()
 }
 
 func drawRadialGlow(
@@ -66,9 +200,8 @@ func drawRadialGlow(
     innerColor: CGColor,
     outerColor: CGColor
 ) {
-    let space = CGColorSpace(name: CGColorSpace.sRGB)!
     guard let gradient = CGGradient(
-        colorsSpace: space,
+        colorsSpace: sRGBSpace,
         colors: [innerColor, outerColor] as CFArray,
         locations: [0.0, 1.0]
     ) else { return }
@@ -125,7 +258,6 @@ func drawMenuBarIcons(in ctx: CGContext, width: CGFloat, canvasHeight: CGFloat, 
 
     ctx.saveGState()
 
-    // Left: macOS menu bar items matching Resources/AppIcon.icon/Assets/menubar.svg.
     let leftPills: [(x: CGFloat, w: CGFloat, h: CGFloat, alpha: CGFloat)] = [
         (18, 34, 4.8, 0.84),
         (61, 23, 4.0, 0.44),
@@ -139,7 +271,6 @@ func drawMenuBarIcons(in ctx: CGContext, width: CGFloat, canvasHeight: CGFloat, 
         ctx.fillPath()
     }
 
-    // Right: Control Center, Wi-Fi, Battery matching menubar.svg.
     let rightMargin: CGFloat = 18
 
     // Control Center (two stacked toggle pills).
@@ -245,7 +376,6 @@ func drawLabelPill(
     width: CGFloat = 114,
     height: CGFloat = 22
 ) {
-    let space = CGColorSpace(name: CGColorSpace.sRGB)!
     let rect = CGRect(
         x: centerX - width / 2.0,
         y: centerY - height / 2.0,
@@ -264,7 +394,7 @@ func drawLabelPill(
     ctx.addPath(pillPath)
     ctx.clip()
     if let pillGradient = CGGradient(
-        colorsSpace: space,
+        colorsSpace: sRGBSpace,
         colors: [
             color(228, 232, 246, 0.78),
             color(202, 208, 228, 0.70),
@@ -296,10 +426,9 @@ func drawLabelPill(
     ctx.restoreGState()
 }
 
-func renderBackground(scale: CGFloat) -> CGImage {
+func renderBackground(scale: CGFloat, layout: LayoutConfig) throws -> CGImage {
     let pixelWidth = Int((canvasWidthPt * scale).rounded())
     let pixelHeight = Int((canvasHeightPt * scale).rounded())
-    let space = CGColorSpace(name: CGColorSpace.sRGB)!
 
     guard let ctx = CGContext(
         data: nil,
@@ -307,11 +436,10 @@ func renderBackground(scale: CGFloat) -> CGImage {
         height: pixelHeight,
         bitsPerComponent: 8,
         bytesPerRow: 0,
-        space: space,
+        space: sRGBSpace,
         bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
     ) else {
-        fputs("Error: failed to create CGContext\n", stderr)
-        exit(1)
+        throw GeneratorError.runtime("failed to create CGContext")
     }
 
     ctx.scaleBy(x: scale, y: scale)
@@ -322,7 +450,6 @@ func renderBackground(scale: CGFloat) -> CGImage {
 
     let fullRect = CGRect(x: 0, y: 0, width: canvasWidthPt, height: canvasHeightPt)
 
-    // Pure black outer frame so the top strip and continuous top corners echo Maskerade's effect.
     ctx.setFillColor(color(0, 0, 0, 1))
     ctx.fill(fullRect)
 
@@ -334,9 +461,8 @@ func renderBackground(scale: CGFloat) -> CGImage {
     ctx.addPath(innerPath)
     ctx.clip()
 
-    // Base dark obsidian gradient matching Maskerade's website and og-image.
     if let baseGradient = CGGradient(
-        colorsSpace: space,
+        colorsSpace: sRGBSpace,
         colors: [
             color(10, 11, 17, 1),
             color(13, 15, 24, 1),
@@ -352,7 +478,6 @@ func renderBackground(scale: CGFloat) -> CGImage {
         )
     }
 
-    // Soft twilight ambient glows (indigo, coral-rose, sky-blue).
     drawRadialGlow(
         in: ctx,
         center: CGPoint(x: 155, y: canvasHeightPt - 150),
@@ -375,7 +500,6 @@ func renderBackground(scale: CGFloat) -> CGImage {
         outerColor: color(56, 189, 248, 0.0)
     )
 
-    // Subtle twilight wave ribbons echoing the app icon's layered curves.
     ctx.saveGState()
     let wave1 = CGMutablePath()
     wave1.move(to: CGPoint(x: -40, y: 65))
@@ -390,7 +514,7 @@ func renderBackground(scale: CGFloat) -> CGImage {
     ctx.addPath(wave1)
     ctx.clip()
     if let waveGradient1 = CGGradient(
-        colorsSpace: space,
+        colorsSpace: sRGBSpace,
         colors: [
             color(129, 140, 248, 0.10),
             color(168, 85, 247, 0.05),
@@ -421,7 +545,7 @@ func renderBackground(scale: CGFloat) -> CGImage {
     ctx.addPath(wave2)
     ctx.clip()
     if let waveGradient2 = CGGradient(
-        colorsSpace: space,
+        colorsSpace: sRGBSpace,
         colors: [
             color(251, 146, 60, 0.08),
             color(99, 102, 241, 0.06),
@@ -438,29 +562,27 @@ func renderBackground(scale: CGFloat) -> CGImage {
     }
     ctx.restoreGState()
 
-    // Gentle spotlight halos behind the left (app) and right (Applications) icon positions.
-    let iconCenterY = canvasHeightPt - iconCenterYFromTopPt
+    let iconCenterY = canvasHeightPt - layout.iconCenterYFromTopPt
     drawRadialGlow(
         in: ctx,
-        center: CGPoint(x: leftIconCenterXPt, y: iconCenterY),
+        center: CGPoint(x: layout.leftIconCenterXPt, y: iconCenterY),
         radius: 86,
         innerColor: color(129, 140, 248, 0.13),
         outerColor: color(129, 140, 248, 0.0)
     )
     drawRadialGlow(
         in: ctx,
-        center: CGPoint(x: rightIconCenterXPt, y: iconCenterY),
+        center: CGPoint(x: layout.rightIconCenterXPt, y: iconCenterY),
         radius: 86,
         innerColor: color(148, 163, 184, 0.10),
         outerColor: color(148, 163, 184, 0.0)
     )
 
     // Subtle frosted light pills behind Finder's forced-black icon labels.
-    let labelCenterY = canvasHeightPt - labelCenterYFromTopPt
-    drawLabelPill(in: ctx, centerX: leftIconCenterXPt, centerY: labelCenterY)
-    drawLabelPill(in: ctx, centerX: rightIconCenterXPt, centerY: labelCenterY)
+    let labelCenterY = canvasHeightPt - layout.labelCenterYFromTopPt
+    drawLabelPill(in: ctx, centerX: layout.leftIconCenterXPt, centerY: labelCenterY)
+    drawLabelPill(in: ctx, centerX: layout.rightIconCenterXPt, centerY: labelCenterY)
 
-    // Subtle top-only specular highlight along the masked screen curve (fading down the sides).
     ctx.saveGState()
     let strokedTopEdge = innerPath.copy(
         strokingWithWidth: 1.0,
@@ -471,7 +593,7 @@ func renderBackground(scale: CGFloat) -> CGImage {
     ctx.addPath(strokedTopEdge)
     ctx.clip()
     if let highlightGradient = CGGradient(
-        colorsSpace: space,
+        colorsSpace: sRGBSpace,
         colors: [
             color(255, 255, 255, 0.16),
             color(255, 255, 255, 0.05),
@@ -492,56 +614,32 @@ func renderBackground(scale: CGFloat) -> CGImage {
 
     drawMenuBarIcons(in: ctx, width: canvasWidthPt, canvasHeight: canvasHeightPt, barHeight: topBarHeight)
 
-    // Title and subtitle using AppKit/CoreText for native SF Pro rendering.
-    let nsContext = NSGraphicsContext(cgContext: ctx, flipped: false)
-    NSGraphicsContext.saveGraphicsState()
-    NSGraphicsContext.current = nsContext
-
-    let titleFont = NSFont.systemFont(ofSize: 30, weight: .bold)
-    let titleAttrs: [NSAttributedString.Key: Any] = [
-        .font: titleFont,
-        .foregroundColor: NSColor(srgbRed: 0.96, green: 0.965, blue: 0.98, alpha: 1.0),
-        .kern: -0.7,
-    ]
-    let titleString = NSAttributedString(string: "Maskerade", attributes: titleAttrs)
-    let titleSize = titleString.size()
-    let titleRect = CGRect(
-        x: (canvasWidthPt - titleSize.width) / 2.0,
-        y: canvasHeightPt - 54 - titleSize.height,
-        width: titleSize.width,
-        height: titleSize.height
+    // Pure CoreText rendering so the script stays 100% headless-safe without AppKit.
+    drawCenteredText(
+        in: ctx,
+        text: "Maskerade",
+        fontSize: 30,
+        weight: 0.4,
+        textColor: CGColor(colorSpace: sRGBSpace, components: [0.96, 0.965, 0.98, 1.0])!,
+        kern: -0.7,
+        topOffset: 54
     )
-    titleString.draw(in: titleRect)
-
-    let subtitleFont = NSFont.systemFont(ofSize: 13, weight: .medium)
-    let subtitleAttrs: [NSAttributedString.Key: Any] = [
-        .font: subtitleFont,
-        .foregroundColor: NSColor(srgbRed: 0.72, green: 0.74, blue: 0.81, alpha: 0.88),
-        .kern: -0.1,
-    ]
-    let subtitleString = NSAttributedString(
-        string: "Drag Maskerade to Applications to install",
-        attributes: subtitleAttrs
+    drawCenteredText(
+        in: ctx,
+        text: "Drag Maskerade to Applications to install",
+        fontSize: 13,
+        weight: 0.23,
+        textColor: CGColor(colorSpace: sRGBSpace, components: [0.72, 0.74, 0.81, 0.88])!,
+        kern: -0.1,
+        topOffset: 95
     )
-    let subtitleSize = subtitleString.size()
-    let subtitleRect = CGRect(
-        x: (canvasWidthPt - subtitleSize.width) / 2.0,
-        y: canvasHeightPt - 95 - subtitleSize.height,
-        width: subtitleSize.width,
-        height: subtitleSize.height
-    )
-    subtitleString.draw(in: subtitleRect)
 
-    NSGraphicsContext.restoreGraphicsState()
-
-    // Center arrow between the left app icon and right Applications folder.
-    let arrowCenterX = canvasWidthPt / 2.0
+    let arrowCenterX = (layout.leftIconCenterXPt + layout.rightIconCenterXPt) / 2.0
     let arrowCenterY = iconCenterY
     let shaftStartX = arrowCenterX - 32
     let shaftEndX = arrowCenterX + 30
     let headSize: CGFloat = 11
 
-    // Soft ambient glow behind the arrow.
     drawRadialGlow(
         in: ctx,
         center: CGPoint(x: arrowCenterX + 2, y: arrowCenterY),
@@ -550,7 +648,6 @@ func renderBackground(scale: CGFloat) -> CGImage {
         outerColor: color(165, 180, 252, 0.0)
     )
 
-    // Gradient shaft.
     ctx.saveGState()
     let shaftPath = CGMutablePath()
     shaftPath.move(to: CGPoint(x: shaftStartX, y: arrowCenterY))
@@ -564,7 +661,7 @@ func renderBackground(scale: CGFloat) -> CGImage {
     ctx.addPath(strokedShaft)
     ctx.clip()
     if let arrowGradient = CGGradient(
-        colorsSpace: space,
+        colorsSpace: sRGBSpace,
         colors: [
             color(255, 255, 255, 0.16),
             color(255, 255, 255, 0.76),
@@ -580,7 +677,6 @@ func renderBackground(scale: CGFloat) -> CGImage {
     }
     ctx.restoreGState()
 
-    // Arrowhead chevron.
     ctx.saveGState()
     ctx.setStrokeColor(color(255, 255, 255, 0.80))
     ctx.setLineWidth(2.6)
@@ -593,21 +689,19 @@ func renderBackground(scale: CGFloat) -> CGImage {
     ctx.restoreGState()
 
     guard let image = ctx.makeImage() else {
-        fputs("Error: failed to create output CGImage\n", stderr)
-        exit(1)
+        throw GeneratorError.runtime("failed to create output CGImage")
     }
     return image
 }
 
-func writePNG(_ image: CGImage, to url: URL, dpi: Double) {
+func writePNG(_ image: CGImage, to url: URL, dpi: Double) throws {
     guard let destination = CGImageDestinationCreateWithURL(
         url as CFURL,
         UTType.png.identifier as CFString,
         1,
         nil
     ) else {
-        fputs("Error: failed to create PNG destination at \(url.path)\n", stderr)
-        exit(1)
+        throw GeneratorError.runtime("failed to create PNG destination at \(url.path)")
     }
 
     let properties: [CFString: Any] = [
@@ -616,62 +710,81 @@ func writePNG(_ image: CGImage, to url: URL, dpi: Double) {
     ]
     CGImageDestinationAddImage(destination, image, properties as CFDictionary)
     guard CGImageDestinationFinalize(destination) else {
-        fputs("Error: failed to write PNG to \(url.path)\n", stderr)
-        exit(1)
+        throw GeneratorError.runtime("failed to write PNG to \(url.path)")
     }
 }
 
-let (outputPath, previewPNGPath) = parseArguments()
-let outputURL = URL(fileURLWithPath: outputPath)
-let tempDir = FileManager.default.temporaryDirectory
-    .appendingPathComponent("maskerade-dmg-bg-\(UUID().uuidString)", isDirectory: true)
-
-do {
-    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-    try FileManager.default.createDirectory(
-        at: outputURL.deletingLastPathComponent(),
-        withIntermediateDirectories: true
-    )
-} catch {
-    fputs("Error: failed to create directories: \(error.localizedDescription)\n", stderr)
-    exit(1)
-}
-defer {
-    try? FileManager.default.removeItem(at: tempDir)
-}
-
-let image1x = renderBackground(scale: 1.0)
-let image2x = renderBackground(scale: 2.0)
-
-let png1xURL = tempDir.appendingPathComponent("background@1x.png")
-let png2xURL = tempDir.appendingPathComponent("background@2x.png")
-writePNG(image1x, to: png1xURL, dpi: 72.0)
-writePNG(image2x, to: png2xURL, dpi: 144.0)
-
-if let previewPNGPath {
-    let previewURL = URL(fileURLWithPath: previewPNGPath)
-    try? FileManager.default.createDirectory(
-        at: previewURL.deletingLastPathComponent(),
-        withIntermediateDirectories: true
-    )
-    writePNG(image2x, to: previewURL, dpi: 144.0)
-}
-
-if outputURL.pathExtension.lowercased() == "png" {
-    writePNG(image2x, to: outputURL, dpi: 144.0)
-} else {
-    let process = Process()
-    process.executableURL = URL(fileURLWithPath: "/usr/bin/tiffutil")
-    process.arguments = ["-cathidpicheck", png1xURL.path, png2xURL.path, "-out", outputURL.path]
+func run() -> Int32 {
     do {
-        try process.run()
-        process.waitUntilExit()
-        if process.terminationStatus != 0 {
-            fputs("Error: tiffutil exited with status \(process.terminationStatus)\n", stderr)
-            exit(1)
+        guard let layout = try parseArguments() else {
+            return 0
         }
+
+        let outputURL = URL(fileURLWithPath: layout.outputPath)
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("maskerade-dmg-bg-\(UUID().uuidString)", isDirectory: true)
+
+        do {
+            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(
+                at: outputURL.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+        } catch {
+            throw GeneratorError.runtime("failed to create directories: \(error.localizedDescription)")
+        }
+        defer {
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+
+        let image1x = try renderBackground(scale: 1.0, layout: layout)
+        let image2x = try renderBackground(scale: 2.0, layout: layout)
+
+        let png1xURL = tempDir.appendingPathComponent("background@1x.png")
+        let png2xURL = tempDir.appendingPathComponent("background@2x.png")
+        try writePNG(image1x, to: png1xURL, dpi: 72.0)
+        try writePNG(image2x, to: png2xURL, dpi: 144.0)
+
+        if let previewPNGPath = layout.previewPNGPath {
+            let previewURL = URL(fileURLWithPath: previewPNGPath)
+            do {
+                try FileManager.default.createDirectory(
+                    at: previewURL.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+            } catch {
+                throw GeneratorError.runtime("failed to create preview directory: \(error.localizedDescription)")
+            }
+            try writePNG(image2x, to: previewURL, dpi: 144.0)
+        }
+
+        if outputURL.pathExtension.lowercased() == "png" {
+            try writePNG(image2x, to: outputURL, dpi: 144.0)
+        } else {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/tiffutil")
+            process.arguments = ["-cathidpicheck", png1xURL.path, png2xURL.path, "-out", outputURL.path]
+            do {
+                try process.run()
+                process.waitUntilExit()
+                if process.terminationStatus != 0 {
+                    throw GeneratorError.runtime("tiffutil exited with status \(process.terminationStatus)")
+                }
+            } catch let err as GeneratorError {
+                throw err
+            } catch {
+                throw GeneratorError.runtime("failed to run tiffutil: \(error.localizedDescription)")
+            }
+        }
+
+        return 0
+    } catch let err as GeneratorError {
+        fputs("Error: \(err.message)\n", stderr)
+        return err.exitCode
     } catch {
-        fputs("Error: failed to run tiffutil: \(error.localizedDescription)\n", stderr)
-        exit(1)
+        fputs("Error: \(error.localizedDescription)\n", stderr)
+        return 1
     }
 }
+
+exit(run())

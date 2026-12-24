@@ -1,5 +1,4 @@
 import CoreGraphics
-import Darwin
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
@@ -16,7 +15,7 @@ struct RenderResult: Sendable {
     let wasUpscaled: Bool
 }
 
-enum WallpaperRendererError: LocalizedError, Sendable {
+enum WallpaperRendererError: LocalizedError, Equatable, Sendable {
     case unreadableSource(URL)
     case missingImageDimensions(URL)
     case thumbnailCreationFailed(URL)
@@ -46,6 +45,19 @@ enum WallpaperRendererError: LocalizedError, Sendable {
 }
 
 struct WallpaperRenderer: WallpaperRendering {
+    typealias OutputFormat = (uti: CFString, fileExtension: String)
+
+    private struct DecodedImage {
+        let image: CGImage
+        let sourceScale: Double
+        let outputUTI: CFString
+    }
+
+    private struct CompositeOutput {
+        let image: CGImage
+        let wasUpscaled: Bool
+    }
+
     private static let cornerCurveExtent: CGFloat = 1.528665
     private static let maxDecodePixelCap: Int = 12288
     private static let allowedOutputTypes: Set<String> = [
@@ -57,12 +69,61 @@ struct WallpaperRenderer: WallpaperRendering {
         (CGImageDestinationCopyTypeIdentifiers() as? [String]) ?? []
     ).intersection(allowedOutputTypes)
 
+    private static let linearColorSpaceNames: Set<String> = [
+        CGColorSpace.linearSRGB as String,
+        CGColorSpace.genericRGBLinear as String,
+        CGColorSpace.linearDisplayP3 as String,
+        CGColorSpace.linearITUR_2020 as String,
+        CGColorSpace.acescgLinear as String,
+        CGColorSpace.extendedLinearSRGB as String,
+        CGColorSpace.extendedLinearDisplayP3 as String,
+        CGColorSpace.extendedLinearITUR_2020 as String,
+    ]
+
+    private static let wideGamutLinearColorSpaceNames: Set<String> = [
+        CGColorSpace.linearDisplayP3 as String,
+        CGColorSpace.linearITUR_2020 as String,
+        CGColorSpace.acescgLinear as String,
+        CGColorSpace.extendedLinearDisplayP3 as String,
+        CGColorSpace.extendedLinearITUR_2020 as String,
+    ]
+
+    private static let ultraWideColorSpaceNames: Set<String> = [
+        CGColorSpace.rommrgb as String,
+        CGColorSpace.itur_2020 as String,
+        CGColorSpace.itur_2020_sRGBGamma as String,
+    ]
+
+    // Immutable CGPath initialized once; safe to share across threads.
+    private nonisolated(unsafe) static let unitCornerPath: CGPath = {
+        let path = CGMutablePath()
+        path.move(to: CGPoint(x: 0, y: 0))
+        path.addLine(to: CGPoint(x: cornerCurveExtent, y: 0))
+        path.addCurve(
+            to: CGPoint(x: 0.63149379, y: 0.07491139),
+            control1: CGPoint(x: 1.08849296, y: 0),
+            control2: CGPoint(x: 0.86840694, y: 0)
+        )
+        path.addCurve(
+            to: CGPoint(x: 0.07491139, y: 0.63149379),
+            control1: CGPoint(x: 0.37282383, y: 0.16905956),
+            control2: CGPoint(x: 0.16905956, y: 0.37282383)
+        )
+        path.addCurve(
+            to: CGPoint(x: 0, y: cornerCurveExtent),
+            control1: CGPoint(x: 0, y: 0.86840694),
+            control2: CGPoint(x: 0, y: 1.08849296)
+        )
+        path.closeSubpath()
+        return path.copy() ?? path
+    }()
+
     let cornerRadiusPoints: CGFloat
     let compressionQuality: Double
 
     init(
         cornerRadiusPoints: CGFloat = DisplayProfile.defaultCornerRadiusPoints,
-        compressionQuality: Double = 0.95
+        compressionQuality: Double = 0.94
     ) {
         self.cornerRadiusPoints = cornerRadiusPoints
         self.compressionQuality = compressionQuality
@@ -71,7 +132,7 @@ struct WallpaperRenderer: WallpaperRendering {
     static func preferredOutputFormat(
         for imageSource: CGImageSource,
         fallbackExtension: String = ""
-    ) -> (uti: CFString, fileExtension: String) {
+    ) -> OutputFormat {
         if let sourceType = CGImageSourceGetType(imageSource) as String?,
            supportedOutputTypes.contains(sourceType)
         {
@@ -81,38 +142,46 @@ struct WallpaperRenderer: WallpaperRendering {
             return (sourceType as CFString, cleanExt)
         }
 
+        if supportedOutputTypes.contains(UTType.heic.identifier) {
+            let ext = UTType.heic.preferredFilenameExtension ?? "heic"
+            return (UTType.heic.identifier as CFString, ext)
+        }
+
+        if supportedOutputTypes.contains(UTType.jpeg.identifier) {
+            let ext = UTType.jpeg.preferredFilenameExtension ?? "jpg"
+            return (UTType.jpeg.identifier as CFString, ext)
+        }
+
         return (UTType.png.identifier as CFString, "png")
     }
 
-    static func preferredOutputFormat(for sourceURL: URL) -> (uti: CFString, fileExtension: String) {
-        guard let source = CGImageSourceCreateWithURL(sourceURL as CFURL, nil) else {
-            return (UTType.png.identifier as CFString, "png")
-        }
-        return preferredOutputFormat(for: source, fallbackExtension: sourceURL.pathExtension)
-    }
+    static func inspectDecodableOutputFormat(at url: URL) -> OutputFormat? {
+        autoreleasepool {
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+                return nil
+            }
+            let primaryIndex = CGImageSourceGetPrimaryImageIndex(source)
+            guard let props = CGImageSourceCopyPropertiesAtIndex(source, primaryIndex, nil) as? [CFString: Any],
+                  let width = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+                  let height = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
+                  width > 0,
+                  height > 0
+            else {
+                return nil
+            }
 
-    static func inspectDecodableOutputFormat(at url: URL) -> (uti: CFString, fileExtension: String)? {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-              let width = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
-              let height = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
-              width > 0,
-              height > 0
-        else {
-            return nil
-        }
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: false,
+                kCGImageSourceThumbnailMaxPixelSize: 64,
+                kCGImageSourceShouldCache: false,
+            ]
+            guard CGImageSourceCreateThumbnailAtIndex(source, primaryIndex, options as CFDictionary) != nil else {
+                return nil
+            }
 
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: 64,
-            kCGImageSourceShouldCache: false,
-        ]
-        guard CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) != nil else {
-            return nil
+            return preferredOutputFormat(for: source, fallbackExtension: url.pathExtension)
         }
-
-        return preferredOutputFormat(for: source, fallbackExtension: url.pathExtension)
     }
 
     static func canDecodeImage(at url: URL) -> Bool {
@@ -124,9 +193,60 @@ struct WallpaperRenderer: WallpaperRendering {
         for display: DisplayProfile,
         to destinationURL: URL
     ) throws -> RenderResult {
-        guard let source = CGImageSourceCreateWithURL(sourceURL as CFURL, nil),
-              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
-        else {
+        let width = max(1, display.pixelWidth)
+        let height = max(1, display.pixelHeight)
+        let menuBarPx = max(0, min(display.menuBarHeightPx, height - 1))
+        let contentHeight = height - menuBarPx
+
+        // Release the decoded source image and CGContext before encoding so peak memory stays bounded.
+        let rendered: (image: CGImage, outputUTI: CFString, wasUpscaled: Bool) = try {
+            let decoded = try autoreleasepool {
+                try Self.decodeImage(
+                    sourceURL: sourceURL,
+                    width: width,
+                    contentHeight: contentHeight
+                )
+            }
+            let composite = try autoreleasepool {
+                try renderComposite(
+                    decodedImage: decoded.image,
+                    width: width,
+                    height: height,
+                    contentHeight: contentHeight,
+                    backingScaleFactor: display.backingScaleFactor,
+                    sourceScale: decoded.sourceScale
+                )
+            }
+            return (composite.image, decoded.outputUTI, composite.wasUpscaled)
+        }()
+
+        try autoreleasepool {
+            try encodeAtomically(
+                image: rendered.image,
+                outputUTI: rendered.outputUTI,
+                to: destinationURL
+            )
+        }
+
+        return RenderResult(
+            outputURL: destinationURL,
+            pixelWidth: width,
+            pixelHeight: height,
+            wasUpscaled: rendered.wasUpscaled
+        )
+    }
+
+    private static func decodeImage(
+        sourceURL: URL,
+        width: Int,
+        contentHeight: Int
+    ) throws -> DecodedImage {
+        guard let source = CGImageSourceCreateWithURL(sourceURL as CFURL, nil) else {
+            throw WallpaperRendererError.unreadableSource(sourceURL)
+        }
+
+        let primaryIndex = CGImageSourceGetPrimaryImageIndex(source)
+        guard let props = CGImageSourceCopyPropertiesAtIndex(source, primaryIndex, nil) as? [CFString: Any] else {
             throw WallpaperRendererError.unreadableSource(sourceURL)
         }
 
@@ -138,28 +258,22 @@ struct WallpaperRenderer: WallpaperRendering {
             throw WallpaperRendererError.missingImageDimensions(sourceURL)
         }
 
-        let orientation = (props[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+        let orientation = imageOrientation(from: props)
         if (5...8).contains(orientation) {
             swap(&sourceWidth, &sourceHeight)
         }
-
-        let width = max(1, display.pixelWidth)
-        let height = max(1, display.pixelHeight)
-        let menuBarPx = max(0, min(display.menuBarHeightPx, height - 1))
-        let contentHeight = height - menuBarPx
-        let maxRadiusPx = min(CGFloat(width), CGFloat(contentHeight)) / (2.0 * Self.cornerCurveExtent)
-        let radiusPx = max(0, min(cornerRadiusPoints * display.backingScaleFactor, maxRadiusPx))
 
         let sourceScale = max(
             Double(width) / Double(sourceWidth),
             Double(contentHeight) / Double(sourceHeight)
         )
-        let wasUpscaled = sourceScale > 1.0
         let estimatedDrawWidth = max(1, Int(ceil(Double(sourceWidth) * sourceScale)))
         let estimatedDrawHeight = max(1, Int(ceil(Double(sourceHeight) * sourceScale)))
+        // Add 2 px headroom so ImageIO minor-axis rounding does not trigger redundant upscaling.
+        let desiredMaxPixelSize = max(estimatedDrawWidth, estimatedDrawHeight) + 2
         let maxPixelSize = max(
             max(width, contentHeight),
-            min(max(estimatedDrawWidth, estimatedDrawHeight), Self.maxDecodePixelCap)
+            min(desiredMaxPixelSize, Self.maxDecodePixelCap)
         )
 
         let thumbnailOptions: [CFString: Any] = [
@@ -167,25 +281,52 @@ struct WallpaperRenderer: WallpaperRendering {
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
             kCGImageSourceShouldCache: false,
+            kCGImageSourceDecodeRequest: kCGImageSourceDecodeToSDR,
         ]
 
-        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions as CFDictionary) else {
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, primaryIndex, thumbnailOptions as CFDictionary) else {
             throw WallpaperRendererError.thumbnailCreationFailed(sourceURL)
         }
 
-        let imageWidth = max(1, image.width)
-        let imageHeight = max(1, image.height)
+        let (outputUTI, _) = preferredOutputFormat(
+            for: source,
+            fallbackExtension: sourceURL.pathExtension
+        )
+
+        return DecodedImage(
+            image: image,
+            sourceScale: sourceScale,
+            outputUTI: outputUTI
+        )
+    }
+
+    private func renderComposite(
+        decodedImage: CGImage,
+        width: Int,
+        height: Int,
+        contentHeight: Int,
+        backingScaleFactor: CGFloat,
+        sourceScale: Double
+    ) throws -> CompositeOutput {
+        let validScale = backingScaleFactor.isFinite && backingScaleFactor > 0 ? backingScaleFactor : 1.0
+        let validCornerRadius = cornerRadiusPoints.isFinite && cornerRadiusPoints > 0 ? cornerRadiusPoints : 0
+        let maxRadiusPx = min(CGFloat(width), CGFloat(contentHeight)) / (2.0 * Self.cornerCurveExtent)
+        let radiusPx = max(0, min(validCornerRadius * validScale, maxRadiusPx))
+
+        let imageWidth = max(1, decodedImage.width)
+        let imageHeight = max(1, decodedImage.height)
         let drawScale = max(
             Double(width) / Double(imageWidth),
             Double(contentHeight) / Double(imageHeight)
         )
+        let wasUpscaled = sourceScale > 1.0 || drawScale > 1.01
         let drawWidth = max(width, Int(ceil(Double(imageWidth) * drawScale)))
         let drawHeight = max(contentHeight, Int(ceil(Double(imageHeight) * drawScale)))
 
         guard let (ctx, colorSpace) = Self.makeBitmapContext(
             width: width,
             height: height,
-            preferredSpace: image.colorSpace
+            preferredSpace: decodedImage.colorSpace
         ) else {
             throw WallpaperRendererError.bitmapContextCreationFailed
         }
@@ -202,7 +343,7 @@ struct WallpaperRenderer: WallpaperRendering {
         let drawX = floor(Double(width - drawWidth) / 2.0)
         let drawY = floor(Double(contentHeight - drawHeight) / 2.0)
         ctx.draw(
-            image,
+            decodedImage,
             in: CGRect(
                 x: drawX,
                 y: drawY,
@@ -225,24 +366,7 @@ struct WallpaperRenderer: WallpaperRendering {
                 ctx.saveGState()
                 ctx.translateBy(x: x, y: y)
                 ctx.scaleBy(x: sx * radiusPx, y: sy * radiusPx)
-                ctx.move(to: CGPoint(x: 0, y: 0))
-                ctx.addLine(to: CGPoint(x: Self.cornerCurveExtent, y: 0))
-                ctx.addCurve(
-                    to: CGPoint(x: 0.63149379, y: 0.07491139),
-                    control1: CGPoint(x: 1.08849296, y: 0),
-                    control2: CGPoint(x: 0.86840694, y: 0)
-                )
-                ctx.addCurve(
-                    to: CGPoint(x: 0.07491139, y: 0.63149379),
-                    control1: CGPoint(x: 0.37282383, y: 0.16905956),
-                    control2: CGPoint(x: 0.16905956, y: 0.37282383)
-                )
-                ctx.addCurve(
-                    to: CGPoint(x: 0, y: Self.cornerCurveExtent),
-                    control1: CGPoint(x: 0, y: 0.86840694),
-                    control2: CGPoint(x: 0, y: 1.08849296)
-                )
-                ctx.closePath()
+                ctx.addPath(Self.unitCornerPath)
                 ctx.fillPath()
                 ctx.restoreGState()
             }
@@ -252,10 +376,14 @@ struct WallpaperRenderer: WallpaperRendering {
             throw WallpaperRendererError.imageExtractionFailed
         }
 
-        let (outputUTI, _) = Self.preferredOutputFormat(
-            for: source,
-            fallbackExtension: sourceURL.pathExtension
-        )
+        return CompositeOutput(image: outputImage, wasUpscaled: wasUpscaled)
+    }
+
+    private func encodeAtomically(
+        image: CGImage,
+        outputUTI: CFString,
+        to destinationURL: URL
+    ) throws {
         let parentDir = destinationURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
 
@@ -273,24 +401,36 @@ struct WallpaperRenderer: WallpaperRendering {
             throw WallpaperRendererError.destinationCreationFailed(destinationURL)
         }
 
-        let destinationProperties: [CFString: Any] = [
-            kCGImageDestinationLossyCompressionQuality: compressionQuality,
-        ]
-        CGImageDestinationAddImage(destination, outputImage, destinationProperties as CFDictionary)
+        let outputUTIString = outputUTI as String
+        let destinationProperties: CFDictionary?
+        if outputUTIString == UTType.heic.identifier || outputUTIString == UTType.jpeg.identifier {
+            destinationProperties = [
+                kCGImageDestinationLossyCompressionQuality: compressionQuality,
+            ] as CFDictionary
+        } else {
+            destinationProperties = nil
+        }
+
+        CGImageDestinationAddImage(destination, image, destinationProperties)
 
         guard CGImageDestinationFinalize(destination) else {
             throw WallpaperRendererError.destinationFinalizationFailed(destinationURL)
         }
 
-        try Self.atomicMove(from: tempURL, to: destinationURL)
+        try FileSystem.atomicReplace(from: tempURL, to: destinationURL)
         movedTemp = true
+    }
 
-        return RenderResult(
-            outputURL: destinationURL,
-            pixelWidth: width,
-            pixelHeight: height,
-            wasUpscaled: wasUpscaled
-        )
+    static func imageOrientation(from properties: [CFString: Any]) -> Int {
+        if let topLevel = (properties[kCGImagePropertyOrientation] as? NSNumber)?.intValue {
+            return topLevel
+        }
+        if let tiff = properties[kCGImagePropertyTIFFDictionary] as? [CFString: Any],
+           let tiffOrientation = (tiff[kCGImagePropertyTIFFOrientation] as? NSNumber)?.intValue
+        {
+            return tiffOrientation
+        }
+        return 1
     }
 
     private static func makeBitmapContext(
@@ -317,16 +457,31 @@ struct WallpaperRenderer: WallpaperRendering {
     private static func candidateColorSpaces(for imageSpace: CGColorSpace?) -> [CGColorSpace] {
         var candidates: [CGColorSpace] = []
         if let imageSpace {
+            let spaceName = imageSpace.name as String?
             let isExtended = CGColorSpaceUsesExtendedRange(imageSpace)
             let isHDRTransfer = CGColorSpaceUsesITUR_2100TF(imageSpace)
+            let isLinear = spaceName.map { linearColorSpaceNames.contains($0) } == true
+                || (spaceName?.localizedCaseInsensitiveContains("linear") == true)
+            let isUltraWide = spaceName.map { ultraWideColorSpaceNames.contains($0) } == true
+                || (spaceName?.localizedCaseInsensitiveContains("prophoto") == true)
+                || (spaceName?.localizedCaseInsensitiveContains("romm") == true)
+
             if imageSpace.model == .rgb,
                imageSpace.supportsOutput,
                !isExtended,
-               !isHDRTransfer
+               !isHDRTransfer,
+               !isLinear,
+               !isUltraWide
             {
                 candidates.append(imageSpace)
             }
-            if (imageSpace.isWideGamutRGB || isExtended || isHDRTransfer),
+
+            let prefersWideGamut = imageSpace.isWideGamutRGB
+                || isExtended
+                || isHDRTransfer
+                || isUltraWide
+                || spaceName.map { wideGamutLinearColorSpaceNames.contains($0) } == true
+            if prefersWideGamut,
                let displayP3 = CGColorSpace(name: CGColorSpace.displayP3)
             {
                 candidates.append(displayP3)
@@ -336,25 +491,5 @@ struct WallpaperRenderer: WallpaperRendering {
             candidates.append(sRGB)
         }
         return candidates
-    }
-
-    private static func atomicMove(from tempURL: URL, to destinationURL: URL) throws {
-        let result: Int32 = tempURL.withUnsafeFileSystemRepresentation { src in
-            destinationURL.withUnsafeFileSystemRepresentation { dst in
-                guard let src, let dst else {
-                    errno = EINVAL
-                    return -1
-                }
-                return Darwin.rename(src, dst)
-            }
-        }
-        if result != 0 {
-            let err = errno
-            if err == EXDEV {
-                _ = try FileManager.default.replaceItemAt(destinationURL, withItemAt: tempURL)
-            } else {
-                throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
-            }
-        }
     }
 }

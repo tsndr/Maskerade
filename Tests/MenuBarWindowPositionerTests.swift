@@ -130,14 +130,95 @@ final class MenuBarWindowPositionerTests: XCTestCase {
     func testMatchingStatusItemFrameReturnsNilWhenNoValidCandidatesExist() {
         let screen = CGRect(x: 0, y: 0, width: 1728, height: 1117)
         let tooLow = CGRect(x: 1200, y: 900, width: 28, height: 37)
+        let tooHigh = CGRect(x: 1200, y: 1130, width: 28, height: 37)
         let offScreen = CGRect(x: 2000, y: 1080, width: 28, height: 37)
 
         let matched = MenuBarWindowPositioner.matchingStatusItemFrame(
-            from: [tooLow, offScreen],
+            from: [tooLow, tooHigh, offScreen],
             on: screen,
             mouseLocation: CGPoint(x: 1214, y: 1095)
         )
 
         XCTAssertNil(matched)
+    }
+
+    func testMatchingStatusItemFrameAllowsAutoHiddenSlidingMenuBarAboveScreenTop() {
+        let screen = CGRect(x: 0, y: 0, width: 1728, height: 1117)
+        let slidingIcon = CGRect(x: 1300, y: 1105, width: 28, height: 37)
+
+        let matched = MenuBarWindowPositioner.matchingStatusItemFrame(
+            from: [slidingIcon],
+            on: screen,
+            mouseLocation: CGPoint(x: 1314, y: 1115)
+        )
+
+        XCTAssertEqual(matched, slidingIcon)
+    }
+
+    func testCenteredOriginXClampsAgainstVisibleFrameForSideDock() {
+        let leftDockVisibleFrame = CGRect(x: 72, y: 0, width: 1656, height: 1080)
+        let leftEdgeIcon = CGRect(x: 80, y: 1080, width: 28, height: 37)
+        XCTAssertEqual(
+            MenuBarWindowPositioner.centeredOriginX(
+                iconFrame: leftEdgeIcon,
+                windowWidth: 288,
+                screenFrame: leftDockVisibleFrame
+            ),
+            80
+        )
+
+        let rightDockVisibleFrame = CGRect(x: 0, y: 0, width: 1656, height: 1080)
+        let rightEdgeIcon = CGRect(x: 1640, y: 1080, width: 28, height: 37)
+        XCTAssertEqual(
+            MenuBarWindowPositioner.centeredOriginX(
+                iconFrame: rightEdgeIcon,
+                windowWidth: 288,
+                screenFrame: rightDockVisibleFrame
+            ),
+            1360
+        )
+    }
+
+    func testMatchingAndClampingOnNegativeSecondaryDisplayWithSideDock() {
+        let screenFrame = CGRect(x: -2560, y: -300, width: 2560, height: 1440)
+        let visibleFrame = CGRect(x: -2488, y: -300, width: 2488, height: 1415)
+        let normalIcon = CGRect(x: -2500, y: 1115, width: 28, height: 25)
+        let slidingIcon = CGRect(x: -400, y: 1132, width: 28, height: 25)
+
+        let matchedSliding = MenuBarWindowPositioner.matchingStatusItemFrame(
+            from: [normalIcon, slidingIcon],
+            on: screenFrame,
+            mouseLocation: CGPoint(x: -386, y: 1138)
+        )
+        XCTAssertEqual(matchedSliding, slidingIcon)
+
+        let matchedNormal = MenuBarWindowPositioner.matchingStatusItemFrame(
+            from: [normalIcon, slidingIcon],
+            on: screenFrame,
+            mouseLocation: CGPoint(x: -2486, y: 1125)
+        )
+        XCTAssertEqual(matchedNormal, normalIcon)
+
+        XCTAssertEqual(
+            MenuBarWindowPositioner.centeredOriginX(
+                iconFrame: normalIcon,
+                windowWidth: 288,
+                screenFrame: visibleFrame
+            ),
+            -2480
+        )
+    }
+
+    func testClampedOriginYPreventsClippingBelowVisibleFrame() {
+        let visibleFrame = CGRect(x: 0, y: 70, width: 1728, height: 1010)
+
+        XCTAssertEqual(
+            MenuBarWindowPositioner.clampedOriginY(currentY: 40, visibleFrame: visibleFrame),
+            78
+        )
+        XCTAssertEqual(
+            MenuBarWindowPositioner.clampedOriginY(currentY: 400, visibleFrame: visibleFrame),
+            400
+        )
     }
 }

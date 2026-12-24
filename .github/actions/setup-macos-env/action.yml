@@ -1,0 +1,50 @@
+name: Setup macOS environment
+description: Configure Homebrew PATH, Xcode DEVELOPER_DIR, and required CLI tools
+
+inputs:
+  install-gh:
+    description: Install GitHub CLI (gh) if missing
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Configure PATH, Xcode, and Homebrew tools
+      shell: bash
+      env:
+        INSTALL_GH: ${{ inputs.install-gh }}
+      run: |
+        set -euo pipefail
+        PATH_PREFIX=""
+        for dir in /opt/homebrew/bin /usr/local/bin; do
+          if [[ -d "$dir" ]]; then
+            echo "$dir" >> "$GITHUB_PATH"
+            PATH_PREFIX="${PATH_PREFIX:+${PATH_PREFIX}:}${dir}"
+          fi
+        done
+        if [[ -n "$PATH_PREFIX" ]]; then
+          export PATH="${PATH_PREFIX}:${PATH}"
+        fi
+        if [[ -z "${DEVELOPER_DIR:-}" ]]; then
+          ACTIVE_DEV_DIR="$(xcode-select -p 2>/dev/null || true)"
+          if [[ ! -x "${ACTIVE_DEV_DIR}/usr/bin/xcodebuild" ]]; then
+            if [[ -d "/Applications/Xcode.app/Contents/Developer" ]]; then
+              echo "DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer" >> "$GITHUB_ENV"
+            else
+              XCODE_APP="$(find /Applications -maxdepth 1 -name 'Xcode*.app' -type d | sort -V | tail -n 1)"
+              if [[ -n "$XCODE_APP" && -d "${XCODE_APP}/Contents/Developer" ]]; then
+                echo "DEVELOPER_DIR=${XCODE_APP}/Contents/Developer" >> "$GITHUB_ENV"
+              else
+                echo "::error::Xcode is not selected (active: '${ACTIVE_DEV_DIR}') and no /Applications/Xcode*.app was found."
+                exit 1
+              fi
+            fi
+          fi
+        fi
+        if ! command -v xcodegen >/dev/null 2>&1; then
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
+        fi
+        if [[ "$INSTALL_GH" == "true" ]] && ! command -v gh >/dev/null 2>&1; then
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install gh
+        fi

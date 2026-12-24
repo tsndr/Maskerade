@@ -1,7 +1,7 @@
 import Foundation
 import os
 
-enum UpdateFetchError: LocalizedError, Sendable {
+enum UpdateFetchError: LocalizedError, Equatable, Sendable {
     case unexpectedHTTPStatus(Int)
     case downloadTooLarge
     case untrustedRedirect
@@ -29,6 +29,23 @@ protocol UpdateFetching: Sendable {
     ) async throws -> URL
 }
 
+private enum RedirectPolicy {
+    static func handleRedirect(
+        task: URLSessionTask,
+        newRequest request: URLRequest,
+        onBlocked: () -> Void,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard let url = request.url, UpdateManifestValidator.isAllowedRedirectURL(url) else {
+            onBlocked()
+            task.cancel()
+            completionHandler(nil)
+            return
+        }
+        completionHandler(request)
+    }
+}
+
 private final class SafeRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
     private let blockedRedirect = OSAllocatedUnfairLock(initialState: false)
 
@@ -43,21 +60,22 @@ private final class SafeRedirectDelegate: NSObject, URLSessionTaskDelegate, Send
         newRequest request: URLRequest,
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
-        guard let url = request.url, UpdateManifestValidator.isAllowedRedirectURL(url) else {
-            blockedRedirect.withLock { $0 = true }
-            task.cancel()
-            completionHandler(nil)
-            return
-        }
-        completionHandler(request)
+        RedirectPolicy.handleRedirect(
+            task: task,
+            newRequest: request,
+            onBlocked: { blockedRedirect.withLock { $0 = true } },
+            completionHandler: completionHandler
+        )
     }
 }
 
-private final class DownloadSessionDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
-    private struct State {
+private final class DownloadSessionDelegate: NSObject, URLSessionDownloadDelegate, Sendable {
+    private struct State: Sendable {
         var continuation: CheckedContinuation<URL, Error>?
+        var pendingResult: Result<URL, Error>?
         var blockedRedirect = false
         var exceededLimit = false
+        var invalidHTTPStatus: Int?
         var finished = false
     }
 
@@ -76,19 +94,56 @@ private final class DownloadSessionDelegate: NSObject, URLSessionDownloadDelegat
         self.onProgress = onProgress
     }
 
-    func setContinuation(_ continuation: CheckedContinuation<URL, Error>) {
-        lock.withLock { $0.continuation = continuation }
+    /// Returns true if the continuation was stored and the task should resume, or false if already completed.
+    @discardableResult
+    func setContinuation(_ continuation: CheckedContinuation<URL, Error>) -> Bool {
+        let pending = lock.withLock { state -> Result<URL, Error>? in
+            if let pending = state.pendingResult {
+                state.pendingResult = nil
+                return pending
+            }
+            state.continuation = continuation
+            return nil
+        }
+        if let pending {
+            continuation.resume(with: pending)
+            return false
+        }
+        return true
     }
 
-    private func resumeOnce(with result: Result<URL, Error>) {
-        let cont = lock.withLock { state -> CheckedContinuation<URL, Error>? in
-            guard !state.finished else { return nil }
-            state.finished = true
-            let c = state.continuation
-            state.continuation = nil
-            return c
+    func resumeCancelled() {
+        _ = resumeOnce(with: .failure(CancellationError()))
+    }
+
+    @discardableResult
+    private func resumeOnce(with result: Result<URL, Error>) -> Bool {
+        enum Outcome {
+            case alreadyFinished
+            case storedPending
+            case resumeNow(CheckedContinuation<URL, Error>)
         }
-        cont?.resume(with: result)
+
+        let outcome = lock.withLock { state -> Outcome in
+            guard !state.finished else { return .alreadyFinished }
+            state.finished = true
+            if let continuation = state.continuation {
+                state.continuation = nil
+                return .resumeNow(continuation)
+            }
+            state.pendingResult = result
+            return .storedPending
+        }
+
+        switch outcome {
+        case .alreadyFinished:
+            return false
+        case .storedPending:
+            return true
+        case let .resumeNow(continuation):
+            continuation.resume(with: result)
+            return true
+        }
     }
 
     func urlSession(
@@ -98,13 +153,12 @@ private final class DownloadSessionDelegate: NSObject, URLSessionDownloadDelegat
         newRequest request: URLRequest,
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
-        guard let url = request.url, UpdateManifestValidator.isAllowedRedirectURL(url) else {
-            lock.withLock { $0.blockedRedirect = true }
-            task.cancel()
-            completionHandler(nil)
-            return
-        }
-        completionHandler(request)
+        RedirectPolicy.handleRedirect(
+            task: task,
+            newRequest: request,
+            onBlocked: { lock.withLock { $0.blockedRedirect = true } },
+            completionHandler: completionHandler
+        )
     }
 
     func urlSession(
@@ -114,6 +168,15 @@ private final class DownloadSessionDelegate: NSObject, URLSessionDownloadDelegat
         totalBytesWritten: Int64,
         totalBytesExpectedToWrite: Int64
     ) {
+        if let response = downloadTask.response {
+            let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
+            if statusCode != 200 {
+                lock.withLock { $0.invalidHTTPStatus = statusCode }
+                downloadTask.cancel()
+                return
+            }
+        }
+
         if totalBytesWritten > maxBytes
             || (totalBytesExpectedToWrite > 0 && totalBytesExpectedToWrite > maxBytes)
         {
@@ -136,11 +199,11 @@ private final class DownloadSessionDelegate: NSObject, URLSessionDownloadDelegat
         didFinishDownloadingTo location: URL
     ) {
         guard let httpResponse = downloadTask.response as? HTTPURLResponse else {
-            resumeOnce(with: .failure(UpdateFetchError.unexpectedHTTPStatus(0)))
+            _ = resumeOnce(with: .failure(UpdateFetchError.unexpectedHTTPStatus(0)))
             return
         }
         guard httpResponse.statusCode == 200 else {
-            resumeOnce(with: .failure(UpdateFetchError.unexpectedHTTPStatus(httpResponse.statusCode)))
+            _ = resumeOnce(with: .failure(UpdateFetchError.unexpectedHTTPStatus(httpResponse.statusCode)))
             return
         }
 
@@ -149,7 +212,7 @@ private final class DownloadSessionDelegate: NSObject, URLSessionDownloadDelegat
            let size = (attrs[.size] as? NSNumber)?.int64Value,
            size > maxBytes
         {
-            resumeOnce(with: .failure(UpdateFetchError.downloadTooLarge))
+            _ = resumeOnce(with: .failure(UpdateFetchError.downloadTooLarge))
             return
         }
 
@@ -159,25 +222,35 @@ private final class DownloadSessionDelegate: NSObject, URLSessionDownloadDelegat
                 withIntermediateDirectories: true,
                 attributes: [.posixPermissions: 0o700]
             )
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: destinationDirectory.path)
             let destURL = destinationDirectory.appendingPathComponent("\(UUID().uuidString).dmg")
             try fm.moveItem(at: location, to: destURL)
             onProgress(1.0)
-            resumeOnce(with: .success(destURL))
+            if !resumeOnce(with: .success(destURL)) {
+                try? fm.removeItem(at: destURL)
+            }
         } catch {
-            resumeOnce(with: .failure(UpdateFetchError.downloadMovedFailed(error.localizedDescription)))
+            _ = resumeOnce(with: .failure(UpdateFetchError.downloadMovedFailed(error.localizedDescription)))
         }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        guard let error else { return }
+        let (blocked, exceeded, invalidStatus, alreadyFinished) = lock.withLock {
+            ($0.blockedRedirect, $0.exceededLimit, $0.invalidHTTPStatus, $0.finished)
+        }
+        guard !alreadyFinished else { return }
 
-        let (blocked, exceeded) = lock.withLock { ($0.blockedRedirect, $0.exceededLimit) }
         if blocked {
-            resumeOnce(with: .failure(UpdateFetchError.untrustedRedirect))
+            _ = resumeOnce(with: .failure(UpdateFetchError.untrustedRedirect))
         } else if exceeded {
-            resumeOnce(with: .failure(UpdateFetchError.downloadTooLarge))
+            _ = resumeOnce(with: .failure(UpdateFetchError.downloadTooLarge))
+        } else if let status = invalidStatus {
+            _ = resumeOnce(with: .failure(UpdateFetchError.unexpectedHTTPStatus(status)))
+        } else if let error {
+            _ = resumeOnce(with: .failure(error))
         } else {
-            resumeOnce(with: .failure(error))
+            let status = (task.response as? HTTPURLResponse)?.statusCode ?? 0
+            _ = resumeOnce(with: .failure(UpdateFetchError.unexpectedHTTPStatus(status)))
         }
     }
 }
@@ -185,32 +258,46 @@ private final class DownloadSessionDelegate: NSObject, URLSessionDownloadDelegat
 struct UpdateFetcher: UpdateFetching {
     private let manifestURL: URL
     private let downloadsDirectory: URL
+    private let maxDownloadBytes: Int64
+    private let sessionConfigurationFactory: @Sendable () -> URLSessionConfiguration
 
     init(
         manifestURL: URL = UpdateManifestValidator.manifestURL,
-        downloadsDirectory: URL? = nil
+        downloadsDirectory: URL? = nil,
+        maxDownloadBytes: Int64 = UpdateManifestValidator.maxDownloadBytes,
+        sessionConfigurationFactory: @escaping @Sendable () -> URLSessionConfiguration = { .ephemeral }
     ) {
         self.manifestURL = manifestURL
+        self.maxDownloadBytes = maxDownloadBytes
+        self.sessionConfigurationFactory = sessionConfigurationFactory
         if let downloadsDirectory {
             self.downloadsDirectory = downloadsDirectory
         } else {
-            let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
-                ?? FileManager.default.temporaryDirectory
-            let bundleID = Bundle.main.bundleIdentifier ?? "dev.tsndr.maskerade"
-            self.downloadsDirectory = base
-                .appendingPathComponent(bundleID, isDirectory: true)
+            self.downloadsDirectory = AppPaths.cachesDirectory()
                 .appendingPathComponent("Updates", isDirectory: true)
                 .appendingPathComponent("Downloads", isDirectory: true)
         }
     }
 
-    func fetchManifest() async throws -> UpdateManifest {
-        let config = URLSessionConfiguration.ephemeral
+    private func makeSessionConfiguration(
+        requestTimeout: TimeInterval,
+        resourceTimeout: TimeInterval
+    ) -> URLSessionConfiguration {
+        let config = sessionConfigurationFactory()
         config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        config.timeoutIntervalForRequest = 15
-        config.timeoutIntervalForResource = 30
+        config.timeoutIntervalForRequest = requestTimeout
+        config.timeoutIntervalForResource = resourceTimeout
         config.waitsForConnectivity = false
+        config.tlsMinimumSupportedProtocolVersion = .TLSv12
+        return config
+    }
 
+    func fetchManifest() async throws -> UpdateManifest {
+        guard UpdateManifestValidator.isAllowedRedirectURL(manifestURL) else {
+            throw UpdateFetchError.untrustedRedirect
+        }
+
+        let config = makeSessionConfiguration(requestTimeout: 15, resourceTimeout: 30)
         let delegate = SafeRedirectDelegate()
         let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
@@ -255,14 +342,13 @@ struct UpdateFetcher: UpdateFetching {
         from url: URL,
         onProgress: @Sendable @escaping (Double?) -> Void
     ) async throws -> URL {
-        let config = URLSessionConfiguration.ephemeral
-        config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        config.timeoutIntervalForRequest = 30
-        config.timeoutIntervalForResource = 300
-        config.waitsForConnectivity = false
+        guard UpdateManifestValidator.isAllowedRedirectURL(url) else {
+            throw UpdateFetchError.untrustedRedirect
+        }
 
+        let config = makeSessionConfiguration(requestTimeout: 30, resourceTimeout: 300)
         let delegate = DownloadSessionDelegate(
-            maxBytes: UpdateManifestValidator.maxDownloadBytes,
+            maxBytes: maxDownloadBytes,
             destinationDirectory: downloadsDirectory,
             onProgress: onProgress
         )
@@ -273,11 +359,13 @@ struct UpdateFetcher: UpdateFetching {
 
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                delegate.setContinuation(continuation)
-                task.resume()
+                if delegate.setContinuation(continuation) {
+                    task.resume()
+                }
             }
         } onCancel: {
             task.cancel()
+            delegate.resumeCancelled()
         }
     }
 }

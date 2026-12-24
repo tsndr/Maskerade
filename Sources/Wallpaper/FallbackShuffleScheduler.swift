@@ -2,6 +2,9 @@ import Foundation
 
 @MainActor
 final class FallbackShuffleScheduler {
+    private static let timerTaskKey = "shuffleTimer"
+    private static let lockedRetryDelay: TimeInterval = 30.0
+
     private struct DisplaySchedule {
         var urls: [URL]
         var settings: ShuffleSettings
@@ -20,10 +23,12 @@ final class FallbackShuffleScheduler {
     private let now: @MainActor () -> Date
     private let sleep: @MainActor (TimeInterval) async throws -> Void
     private let shuffleURLs: @MainActor ([URL], URL?) -> [URL]
+    private let notificationCenter: NotificationCenter
+    private let isScreenLocked: @MainActor () -> Bool
     private let onAdvance: @MainActor ([String: URL]) -> Void
 
+    private let cleanup = CleanupBag()
     private var schedules: [String: DisplaySchedule] = [:]
-    private var timerTask: Task<Void, Never>?
     private var isActive: Bool = false
 
     init(
@@ -32,12 +37,20 @@ final class FallbackShuffleScheduler {
             try await Task.sleep(for: .seconds(seconds))
         },
         shuffleURLs: @escaping @MainActor ([URL], URL?) -> [URL] = FallbackShuffleScheduler.defaultShuffle,
+        notificationCenter: NotificationCenter = .default,
+        isScreenLocked: @escaping @MainActor () -> Bool = { false },
         onAdvance: @escaping @MainActor ([String: URL]) -> Void
     ) {
         self.now = now
         self.sleep = sleep
         self.shuffleURLs = shuffleURLs
+        self.notificationCenter = notificationCenter
+        self.isScreenLocked = isScreenLocked
         self.onAdvance = onAdvance
+    }
+
+    deinit {
+        cleanup.cancelAndRemoveAll()
     }
 
     var activeDisplayUUIDs: Set<String> {
@@ -47,17 +60,23 @@ final class FallbackShuffleScheduler {
     func configure(assignments: [String: DisplayWallpaperAssignment], active: Bool) {
         isActive = active
         guard active else {
-            timerTask?.cancel()
-            timerTask = nil
+            cleanup.cancelAndRemoveAll()
             schedules.removeAll()
             return
         }
+
+        ensureClockObserver()
 
         let currentTime = now()
         var updated: [String: DisplaySchedule] = [:]
 
         for (uuid, assignment) in assignments {
-            guard case let .shuffle(urls, settings) = assignment, urls.count > 1 else {
+            guard case let .shuffle(rawURLs, settings) = assignment else {
+                continue
+            }
+
+            let urls = Self.deduplicatedURLs(rawURLs)
+            guard urls.count > 1 else {
                 continue
             }
 
@@ -70,12 +89,35 @@ final class FallbackShuffleScheduler {
             }
 
             let existingCurrent = schedules[uuid]?.currentURL
-            let queue = makeQueue(for: urls, order: settings.order, avoidingFirst: nil)
+            var queue = makeQueue(for: urls, order: settings.order, avoidingFirst: nil)
             let startIndex: Int
-            if let existingCurrent, let idx = queue.firstIndex(of: existingCurrent) {
-                startIndex = idx
-            } else {
-                startIndex = 0
+
+            switch settings.order {
+            case .random:
+                if let existingCurrent, let idx = queue.firstIndex(of: existingCurrent) {
+                    if idx != 0 {
+                        queue.swapAt(0, idx)
+                    }
+                    startIndex = 0
+                } else if existingCurrent == nil,
+                          let initialURL = urls.first,
+                          let idx = queue.firstIndex(of: initialURL)
+                {
+                    // Align initial queue[0] with urls.first so currentURL matches what WallpaperApplier applied.
+                    if idx != 0 {
+                        queue.swapAt(0, idx)
+                    }
+                    startIndex = 0
+                } else {
+                    startIndex = 0
+                }
+
+            case .sequential:
+                if let existingCurrent, let idx = queue.firstIndex(of: existingCurrent) {
+                    startIndex = idx
+                } else {
+                    startIndex = 0
+                }
             }
 
             let nextFire = settings.interval.durationSeconds.map { currentTime.addingTimeInterval($0) }
@@ -116,6 +158,11 @@ final class FallbackShuffleScheduler {
 
     func handleWake() {
         guard isActive, !schedules.isEmpty else { return }
+        guard !isScreenLocked() else {
+            rescheduleTimer(minimumDelay: Self.lockedRetryDelay)
+            return
+        }
+
         let currentTime = now()
         var updates: [String: URL] = [:]
 
@@ -161,34 +208,53 @@ final class FallbackShuffleScheduler {
 
     func stop() {
         isActive = false
-        timerTask?.cancel()
-        timerTask = nil
+        cleanup.cancelAndRemoveAll()
         schedules.removeAll()
     }
 
-    private func rescheduleTimer() {
-        timerTask?.cancel()
-        timerTask = nil
+    private func ensureClockObserver() {
+        guard !cleanup.hasObservers else { return }
+        let token = notificationCenter.addObserver(
+            forName: .NSSystemClockDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.isActive, !self.schedules.isEmpty else { return }
+                self.rescheduleTimer()
+            }
+        }
+        cleanup.addObserver(center: notificationCenter, token: token)
+    }
+
+    private func rescheduleTimer(minimumDelay: TimeInterval = 0.05) {
+        cleanup.clearTask(forKey: Self.timerTaskKey)
 
         guard isActive else { return }
         guard let earliestDate = schedules.values.compactMap(\.nextFireDate).min() else {
             return
         }
 
-        let delay = max(0.05, earliestDate.timeIntervalSince(now()))
-        timerTask = Task { @MainActor [weak self] in
-            guard let self else { return }
+        let delay = max(minimumDelay, earliestDate.timeIntervalSince(now()))
+        let sleepFn = self.sleep
+        let task = Task { @MainActor [weak self] in
             do {
-                try await self.sleep(delay)
+                try await sleepFn(delay)
             } catch {
                 return
             }
-            guard !Task.isCancelled, self.isActive else { return }
+            guard !Task.isCancelled, let self, self.isActive else { return }
             self.fireDueTimers()
         }
+        cleanup.setTask(task, forKey: Self.timerTaskKey)
     }
 
     private func fireDueTimers() {
+        guard !isScreenLocked() else {
+            rescheduleTimer(minimumDelay: Self.lockedRetryDelay)
+            return
+        }
+
         let currentTime = now()
         var updates: [String: URL] = [:]
 
@@ -243,6 +309,16 @@ final class FallbackShuffleScheduler {
         case .random:
             return shuffleURLs(urls, previous)
         }
+    }
+
+    private static func deduplicatedURLs(_ urls: [URL]) -> [URL] {
+        var seen: Set<URL> = []
+        var result: [URL] = []
+        result.reserveCapacity(urls.count)
+        for url in urls where seen.insert(url).inserted {
+            result.append(url)
+        }
+        return result
     }
 
     static func defaultShuffle(_ urls: [URL], avoidingFirst previous: URL?) -> [URL] {

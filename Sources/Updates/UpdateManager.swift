@@ -1,7 +1,6 @@
 import AppKit
 import Foundation
 import Observation
-import os
 
 enum UpdateState: Equatable, Sendable {
     case idle
@@ -21,87 +20,26 @@ enum UpdateState: Equatable, Sendable {
     }
 }
 
-private final class UpdateCleanupState: @unchecked Sendable {
-    private struct Storage {
-        var wakeObserver: NSObjectProtocol?
-        var wakeCenter: NotificationCenter?
-        var dailyTask: Task<Void, Never>?
-        var checkTask: Task<Void, Never>?
-        var installTask: Task<Void, Never>?
-    }
-
-    private let lock = OSAllocatedUnfairLock(uncheckedState: Storage())
-
-    func setWakeObserver(_ token: NSObjectProtocol, center: NotificationCenter) {
-        let old = lock.withLockUnchecked { storage -> (NSObjectProtocol?, NotificationCenter?) in
-            let prev = (storage.wakeObserver, storage.wakeCenter)
-            storage.wakeObserver = token
-            storage.wakeCenter = center
-            return prev
-        }
-        if let token = old.0, let center = old.1 {
-            center.removeObserver(token)
-        }
-    }
-
-    func setDailyTask(_ task: Task<Void, Never>?) {
-        let old = lock.withLockUnchecked { storage -> Task<Void, Never>? in
-            let prev = storage.dailyTask
-            storage.dailyTask = task
-            return prev
-        }
-        old?.cancel()
-    }
-
-    func setCheckTask(_ task: Task<Void, Never>?) {
-        let old = lock.withLockUnchecked { storage -> Task<Void, Never>? in
-            let prev = storage.checkTask
-            storage.checkTask = task
-            return prev
-        }
-        old?.cancel()
-    }
-
-    func setInstallTask(_ task: Task<Void, Never>?) {
-        let old = lock.withLockUnchecked { storage -> Task<Void, Never>? in
-            let prev = storage.installTask
-            storage.installTask = task
-            return prev
-        }
-        old?.cancel()
-    }
-
-    func cancelAll() {
-        let snapshot = lock.withLockUnchecked { storage -> Storage in
-            let current = storage
-            storage = Storage()
-            return current
-        }
-        snapshot.dailyTask?.cancel()
-        snapshot.checkTask?.cancel()
-        snapshot.installTask?.cancel()
-        if let token = snapshot.wakeObserver, let center = snapshot.wakeCenter {
-            center.removeObserver(token)
-        }
-    }
-}
-
 @Observable
 @MainActor
 final class UpdateManager {
     static let dailyCheckInterval: TimeInterval = 24 * 60 * 60
     static let invokedCheckInterval: TimeInterval = 60 * 60
+    static let defaultFailureBackoffInterval: TimeInterval = 10 * 60
     static let lastCheckDateKey = "lastUpdateCheckDate"
-    nonisolated static let autoUpdateEnabledInfoKey = "MaskeradeAutoUpdateEnabled"
+    nonisolated static let autoUpdateEnabledInfoKey = UpdateEligibility.autoUpdateEnabledInfoKey
+
+    private static let startupTaskKey = "startup"
+    private static let dailyTaskKey = "daily"
+    private static let checkTaskKey = "check"
+    private static let installTaskKey = "install"
 
     private(set) var state: UpdateState = .idle
 
     private let fetcher: any UpdateFetching
     private let verifier: any UpdateVerifying
     private let installer: any UpdateInstalling
-    private let currentVersionProvider: @Sendable () -> AppVersionInfo?
-    private let autoUpdateEnabledProvider: @Sendable () -> Bool
-    private let isManagedByHomebrewProvider: @Sendable () -> Bool
+    private let eligibility: UpdateEligibilityCache
     private let osVersionProvider: @Sendable () -> OperatingSystemVersion
     private let now: @Sendable () -> Date
     private let userDefaults: UserDefaults
@@ -110,23 +48,25 @@ final class UpdateManager {
     private let sleep: @Sendable (Duration) async throws -> Void
     private let dailyInterval: TimeInterval
     private let invokedInterval: TimeInterval
+    private let failureBackoffInterval: TimeInterval
     private let enforceSigningIdentity: Bool
 
-    private let cleanup = UpdateCleanupState()
+    private let cleanup = CleanupBag()
     private var hasStarted = false
     private var isChecking = false
-    private var hasResolvedAppIdentity = false
-    private var cachedAppIdentity: UpdateIdentity?
-    private var dismissedVersion: SemanticVersion?
+    private var activeCheckID: UInt64 = 0
+    private var activeInstallID: UInt64 = 0
+    private var dismissedVersion: AppVersionInfo?
     private var lastCheckDate: Date?
+    private var lastFailedCheckDate: Date?
 
     init(
         fetcher: any UpdateFetching = UpdateFetcher(),
         verifier: any UpdateVerifying = UpdateVerifier(),
         installer: any UpdateInstalling = UpdateInstaller(),
         currentVersionProvider: @Sendable @escaping () -> AppVersionInfo? = { AppVersionInfo.current() },
-        autoUpdateEnabledProvider: @Sendable @escaping () -> Bool = { UpdateManager.isAutoUpdateEnabled() },
-        isManagedByHomebrewProvider: @Sendable @escaping () -> Bool = { UpdateManager.isManagedByHomebrewCask() },
+        autoUpdateEnabledProvider: @Sendable @escaping () -> Bool = { UpdateEligibility.isAutoUpdateEnabled() },
+        isManagedByHomebrewProvider: @Sendable @escaping () -> Bool = { UpdateEligibility.isManagedByHomebrewCask() },
         osVersionProvider: @Sendable @escaping () -> OperatingSystemVersion = {
             ProcessInfo.processInfo.operatingSystemVersion
         },
@@ -137,14 +77,18 @@ final class UpdateManager {
         sleep: @Sendable @escaping (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
         dailyInterval: TimeInterval = UpdateManager.dailyCheckInterval,
         invokedInterval: TimeInterval = UpdateManager.invokedCheckInterval,
+        failureBackoffInterval: TimeInterval = UpdateManager.defaultFailureBackoffInterval,
         enforceSigningIdentity: Bool = true
     ) {
         self.fetcher = fetcher
         self.verifier = verifier
         self.installer = installer
-        self.currentVersionProvider = currentVersionProvider
-        self.autoUpdateEnabledProvider = autoUpdateEnabledProvider
-        self.isManagedByHomebrewProvider = isManagedByHomebrewProvider
+        self.eligibility = UpdateEligibilityCache(
+            currentVersionProvider: currentVersionProvider,
+            autoUpdateEnabledProvider: autoUpdateEnabledProvider,
+            isManagedByHomebrewProvider: isManagedByHomebrewProvider,
+            enforceSigningIdentity: enforceSigningIdentity
+        )
         self.osVersionProvider = osVersionProvider
         self.now = now
         self.userDefaults = userDefaults
@@ -153,12 +97,13 @@ final class UpdateManager {
         self.sleep = sleep
         self.dailyInterval = dailyInterval
         self.invokedInterval = invokedInterval
+        self.failureBackoffInterval = failureBackoffInterval
         self.enforceSigningIdentity = enforceSigningIdentity
         self.lastCheckDate = userDefaults.object(forKey: Self.lastCheckDateKey) as? Date
     }
 
     deinit {
-        cleanup.cancelAll()
+        cleanup.cancelAndRemoveAll()
     }
 
     #if DEBUG
@@ -176,12 +121,14 @@ final class UpdateManager {
         guard !hasStarted else { return }
         hasStarted = true
 
-        let installer = self.installer
-        Task.detached(priority: .utility) {
-            installer.pruneStaleStagingDirectories()
+        guard eligibility.hasBasicEligibility else {
+            let installer = self.installer
+            let pruneTask = Task {
+                await installer.pruneStaleStagingDirectories()
+            }
+            cleanup.setTask(pruneTask, forKey: Self.startupTaskKey)
+            return
         }
-
-        guard hasBasicUpdateEligibility else { return }
 
         let wakeToken = workspaceCenter.addObserver(
             forName: NSWorkspace.didWakeNotification,
@@ -192,20 +139,29 @@ final class UpdateManager {
                 self?.checkIfIntervalElapsed(self?.dailyInterval ?? Self.dailyCheckInterval)
             }
         }
-        cleanup.setWakeObserver(wakeToken, center: workspaceCenter)
+        cleanup.addObserver(center: workspaceCenter, token: wakeToken)
 
-        let dailyTask = Task { @MainActor [weak self] in
+        let startupTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            await self.runDailyCheckLoop()
-        }
-        cleanup.setDailyTask(dailyTask)
+            await self.installer.pruneStaleStagingDirectories()
+            guard !Task.isCancelled, self.eligibility.hasBasicEligibility else { return }
 
-        // Always check when the app starts.
-        triggerCheck()
+            await self.performCheckNow()
+            guard !Task.isCancelled, self.eligibility.hasBasicEligibility else { return }
+
+            let dailyTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.runDailyCheckLoop()
+            }
+            self.cleanup.setTask(dailyTask, forKey: Self.dailyTaskKey)
+        }
+        cleanup.setTask(startupTask, forKey: Self.startupTaskKey)
     }
 
     func stop() {
-        cleanup.cancelAll()
+        activeCheckID &+= 1
+        activeInstallID &+= 1
+        cleanup.cancelAndRemoveAll()
         hasStarted = false
         isChecking = false
     }
@@ -218,7 +174,7 @@ final class UpdateManager {
     func dismissAvailableUpdate() {
         switch state {
         case let .available(manifest):
-            dismissedVersion = manifest.version
+            dismissedVersion = AppVersionInfo(version: manifest.version, build: manifest.build)
             state = .idle
         case .failed:
             state = .idle
@@ -229,16 +185,16 @@ final class UpdateManager {
 
     func cancelInstall() {
         guard case let .downloading(manifest, _) = state else { return }
-        cleanup.setInstallTask(nil)
+        activeInstallID &+= 1
+        cleanup.clearTask(forKey: Self.installTaskKey)
         state = .available(manifest)
     }
 
     func installAvailableUpdate() {
         guard case let .available(manifest) = state else { return }
 
-        guard autoUpdateEnabledProvider(),
-              !isManagedByHomebrewProvider(),
-              let currentVersion = currentVersionProvider(),
+        guard eligibility.hasBasicEligibility,
+              let currentVersion = eligibility.currentVersion,
               !currentVersion.isPlaceholder
         else {
             state = .failed(
@@ -246,21 +202,6 @@ final class UpdateManager {
                 fallbackURL: manifest.releaseNotesURL
             )
             return
-        }
-
-        let expectedIdentity: UpdateIdentity
-        if enforceSigningIdentity {
-            guard let identity = currentCachedOrResolvedIdentity() else {
-                state = .failed(
-                    message: "Automatic installation requires a Developer ID signed build.",
-                    fallbackURL: manifest.releaseNotesURL
-                )
-                return
-            }
-            expectedIdentity = identity
-        } else {
-            expectedIdentity = currentCachedOrResolvedIdentity()
-                ?? UpdateIdentity(bundleIdentifier: "dev.tsndr.maskerade", teamIdentifier: "0000000000")
         }
 
         switch installer.checkInstallability() {
@@ -271,15 +212,23 @@ final class UpdateManager {
             return
         }
 
+        activeInstallID &+= 1
+        let installID = activeInstallID
         state = .downloading(manifest, progress: nil)
 
         let fetcher = self.fetcher
+        let verifier = self.verifier
         let installer = self.installer
         let terminateApp = self.terminateApp
+        let enforceSigningIdentity = self.enforceSigningIdentity
 
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
-            defer { self.cleanup.setInstallTask(nil) }
+            defer {
+                if self.activeInstallID == installID {
+                    self.cleanup.clearTask(forKey: Self.installTaskKey)
+                }
+            }
 
             var downloadedDMG: URL?
             defer {
@@ -289,27 +238,48 @@ final class UpdateManager {
             }
 
             do {
+                let expectedIdentity: UpdateIdentity
+                if enforceSigningIdentity {
+                    guard let identity = await self.eligibility.resolveAppIdentityIfNeeded(using: verifier) else {
+                        guard !Task.isCancelled, self.activeInstallID == installID else { return }
+                        self.state = .failed(
+                            message: "Automatic installation requires a Developer ID signed build.",
+                            fallbackURL: manifest.releaseNotesURL
+                        )
+                        return
+                    }
+                    expectedIdentity = identity
+                } else {
+                    expectedIdentity = await self.eligibility.resolveAppIdentityIfNeeded(using: verifier)
+                        ?? UpdateIdentity(bundleIdentifier: AppPaths.defaultBundleIdentifier, teamIdentifier: "0000000000")
+                }
+
+                guard !Task.isCancelled, self.activeInstallID == installID else { return }
+
                 let dmgURL = try await fetcher.downloadDMG(from: manifest.dmgURL) { [weak self] fraction in
                     Task { @MainActor [weak self] in
-                        guard let self, case .downloading = self.state else { return }
+                        guard let self,
+                              self.activeInstallID == installID,
+                              case .downloading = self.state
+                        else {
+                            return
+                        }
                         self.state = .downloading(manifest, progress: fraction)
                     }
                 }
                 downloadedDMG = dmgURL
 
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, self.activeInstallID == installID else { return }
                 self.state = .verifying(manifest)
 
-                let stagedUpdate = try await Task.detached(priority: .userInitiated) {
-                    try installer.stageAndVerifyUpdate(
-                        dmgURL: dmgURL,
-                        manifest: manifest,
-                        current: currentVersion,
-                        expectedIdentity: expectedIdentity
-                    )
-                }.value
+                let stagedUpdate = try await installer.stageAndVerifyUpdate(
+                    dmgURL: dmgURL,
+                    manifest: manifest,
+                    current: currentVersion,
+                    expectedIdentity: expectedIdentity
+                )
 
-                guard !Task.isCancelled else {
+                guard !Task.isCancelled, self.activeInstallID == installID else {
                     try? FileManager.default.removeItem(at: stagedUpdate.stagingDirectory)
                     return
                 }
@@ -320,46 +290,57 @@ final class UpdateManager {
                     terminateApp: terminateApp
                 )
             } catch is CancellationError {
-                if case .downloading = self.state {
+                if self.activeInstallID == installID, case .downloading = self.state {
                     self.state = .available(manifest)
                 }
             } catch let urlError as URLError where urlError.code == .cancelled {
-                if case .downloading = self.state {
+                if self.activeInstallID == installID, case .downloading = self.state {
                     self.state = .available(manifest)
                 }
             } catch {
-                self.state = .failed(
-                    message: error.localizedDescription,
-                    fallbackURL: manifest.releaseNotesURL
-                )
+                Log.updates.error("Update installation failed: \(error.localizedDescription, privacy: .public)")
+                if self.activeInstallID == installID {
+                    self.state = .failed(
+                        message: error.localizedDescription,
+                        fallbackURL: manifest.releaseNotesURL
+                    )
+                }
             }
         }
-        cleanup.setInstallTask(task)
+        cleanup.setTask(task, forKey: Self.installTaskKey)
     }
 
     func performCheckNow() async {
-        guard hasBasicUpdateEligibility, !isChecking, !state.isBusy else { return }
-        guard let currentVersion = currentVersionProvider() else { return }
+        guard eligibility.hasBasicEligibility, !isChecking, !state.isBusy else { return }
+        guard let currentVersion = eligibility.currentVersion else { return }
 
+        activeCheckID &+= 1
+        let checkID = activeCheckID
         isChecking = true
-        defer { isChecking = false }
+        defer {
+            if activeCheckID == checkID {
+                isChecking = false
+            }
+        }
 
         if enforceSigningIdentity {
-            let identity = await resolveAppIdentityIfNeeded()
-            guard !Task.isCancelled else { return }
+            let identity = await eligibility.resolveAppIdentityIfNeeded(using: verifier)
+            guard !Task.isCancelled, activeCheckID == checkID else { return }
             guard identity != nil else {
-                cleanup.cancelAll()
+                Log.updates.debug("Disabling automatic updates for unsigned build")
+                cleanup.cancelAndRemoveAll()
                 return
             }
         }
 
-        let checkTime = now()
-        lastCheckDate = checkTime
-        userDefaults.set(checkTime, forKey: Self.lastCheckDateKey)
-
         do {
             let manifest = try await fetcher.fetchManifest()
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, activeCheckID == checkID else { return }
+
+            let checkTime = now()
+            lastCheckDate = checkTime
+            lastFailedCheckDate = nil
+            userDefaults.set(checkTime, forKey: Self.lastCheckDateKey)
 
             let osVersion = osVersionProvider()
             guard UpdateManifestValidator.isEligibleUpdate(
@@ -373,138 +354,67 @@ final class UpdateManager {
                 return
             }
 
-            if dismissedVersion == manifest.version {
+            let candidateInfo = AppVersionInfo(version: manifest.version, build: manifest.build)
+            if dismissedVersion == candidateInfo {
                 return
             }
 
             if !state.isBusy {
                 state = .available(manifest)
             }
+        } catch is CancellationError {
+            return
         } catch {
-            // Background checks fail silently to avoid interrupting the user when offline.
+            if activeCheckID == checkID {
+                lastFailedCheckDate = now()
+            }
+            Log.updates.debug("Background update check failed: \(error.localizedDescription, privacy: .public)")
         }
     }
 
-    nonisolated static let defaultHomebrewCaskroomDirectories: [URL] = [
-        URL(fileURLWithPath: "/opt/homebrew/Caskroom/maskerade", isDirectory: true),
-        URL(fileURLWithPath: "/usr/local/Caskroom/maskerade", isDirectory: true),
-    ]
+    nonisolated static let defaultHomebrewCaskroomDirectories: [URL] =
+        UpdateEligibility.defaultHomebrewCaskroomDirectories
 
     nonisolated static func isManagedByHomebrewCask(
         appBundleURL: URL = Bundle.main.bundleURL,
-        caskroomDirectories: [URL] = UpdateManager.defaultHomebrewCaskroomDirectories,
+        caskroomDirectories: [URL] = UpdateEligibility.defaultHomebrewCaskroomDirectories,
         homeDirectoryURL: URL = FileManager.default.homeDirectoryForCurrentUser,
         fileManager: FileManager = .default
     ) -> Bool {
-        let resolvedAppPath = appBundleURL.standardizedFileURL.resolvingSymlinksInPath().path
-        let appName = appBundleURL.lastPathComponent
-        let standardAppPaths: Set<String> = [
-            URL(fileURLWithPath: "/Applications", isDirectory: true)
-                .appendingPathComponent(appName, isDirectory: true)
-                .standardizedFileURL.path,
-            homeDirectoryURL
-                .appendingPathComponent("Applications", isDirectory: true)
-                .appendingPathComponent(appName, isDirectory: true)
-                .standardizedFileURL.path,
-        ]
-        let isInStandardApplications = standardAppPaths.contains(resolvedAppPath)
-
-        for caskroomDir in caskroomDirectories {
-            let metadataDir = caskroomDir.appendingPathComponent(".metadata", isDirectory: true)
-            var isDir: ObjCBool = false
-            guard fileManager.fileExists(atPath: metadataDir.path, isDirectory: &isDir),
-                  isDir.boolValue
-            else {
-                continue
-            }
-
-            let metadataEntries = (try? fileManager.contentsOfDirectory(
-                at: metadataDir,
-                includingPropertiesForKeys: nil,
-                options: [.skipsHiddenFiles]
-            )) ?? []
-            guard !metadataEntries.isEmpty else {
-                continue
-            }
-
-            if isInStandardApplications {
-                return true
-            }
-
-            // Also detect custom --appdir installs if a Caskroom version entry symlinks to this bundle.
-            let versionEntries = (try? fileManager.contentsOfDirectory(
-                at: caskroomDir,
-                includingPropertiesForKeys: nil,
-                options: [.skipsHiddenFiles]
-            )) ?? []
-            for entry in versionEntries {
-                let candidate = entry.appendingPathComponent(appName, isDirectory: true)
-                if candidate.resolvingSymlinksInPath().standardizedFileURL.path == resolvedAppPath {
-                    return true
-                }
-            }
-        }
-
-        return false
+        UpdateEligibility.isManagedByHomebrewCask(
+            appBundleURL: appBundleURL,
+            caskroomDirectories: caskroomDirectories,
+            homeDirectoryURL: homeDirectoryURL,
+            fileManager: fileManager
+        )
     }
 
     nonisolated static func isAutoUpdateEnabled(in bundle: Bundle = .main) -> Bool {
-        if let boolValue = bundle.object(forInfoDictionaryKey: autoUpdateEnabledInfoKey) as? Bool {
-            return boolValue
-        }
-        if let stringValue = bundle.object(forInfoDictionaryKey: autoUpdateEnabledInfoKey) as? String {
-            switch stringValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-            case "yes", "true", "1":
-                return true
-            default:
+        UpdateEligibility.isAutoUpdateEnabled(in: bundle)
+    }
+
+    private func shouldRunCheck(for interval: TimeInterval) -> Bool {
+        guard !isChecking, !state.isBusy, eligibility.hasBasicEligibility else { return false }
+
+        if let lastFailedCheckDate {
+            let sinceFailure = now().timeIntervalSince(lastFailedCheckDate)
+            if sinceFailure >= 0 && sinceFailure < failureBackoffInterval {
                 return false
             }
         }
-        return false
-    }
 
-    private var hasBasicUpdateEligibility: Bool {
-        guard autoUpdateEnabledProvider(), !isManagedByHomebrewProvider() else {
-            return false
-        }
-        guard let currentVersion = currentVersionProvider(), !currentVersion.isPlaceholder else {
-            return false
-        }
-        if enforceSigningIdentity, hasResolvedAppIdentity, cachedAppIdentity == nil {
-            return false
-        }
-        return true
-    }
-
-    private func resolveAppIdentityIfNeeded() async -> UpdateIdentity? {
-        if hasResolvedAppIdentity {
-            return cachedAppIdentity
-        }
-        let verifier = self.verifier
-        let identity = await Task.detached(priority: .utility) {
-            verifier.currentAppIdentity()
-        }.value
-        cachedAppIdentity = identity
-        hasResolvedAppIdentity = true
-        return identity
-    }
-
-    private func currentCachedOrResolvedIdentity() -> UpdateIdentity? {
-        if !hasResolvedAppIdentity {
-            cachedAppIdentity = verifier.currentAppIdentity()
-            hasResolvedAppIdentity = true
-        }
-        return cachedAppIdentity
-    }
-
-    private func checkIfIntervalElapsed(_ interval: TimeInterval) {
-        guard !isChecking, !state.isBusy, hasBasicUpdateEligibility else { return }
         if let lastCheckDate {
             let elapsed = now().timeIntervalSince(lastCheckDate)
             if elapsed >= 0 && elapsed < interval {
-                return
+                return false
             }
         }
+
+        return true
+    }
+
+    private func checkIfIntervalElapsed(_ interval: TimeInterval) {
+        guard shouldRunCheck(for: interval) else { return }
         triggerCheck()
     }
 
@@ -514,27 +424,47 @@ final class UpdateManager {
             guard let self else { return }
             await self.performCheckNow()
         }
-        cleanup.setCheckTask(task)
+        cleanup.setTask(task, forKey: Self.checkTaskKey)
     }
 
     private func runDailyCheckLoop() async {
         while !Task.isCancelled {
-            let delaySeconds: TimeInterval
-            if let lastCheckDate {
-                let elapsed = max(0, now().timeIntervalSince(lastCheckDate))
-                delaySeconds = max(1, dailyInterval - elapsed)
-            } else {
-                delaySeconds = dailyInterval
-            }
+            guard eligibility.hasBasicEligibility else { return }
 
+            let delaySeconds = nextDailyLoopDelay()
             do {
                 try await sleep(.seconds(delaySeconds))
             } catch {
                 return
             }
 
-            guard !Task.isCancelled else { return }
-            checkIfIntervalElapsed(dailyInterval)
+            guard !Task.isCancelled, eligibility.hasBasicEligibility else { return }
+
+            if shouldRunCheck(for: dailyInterval) {
+                await performCheckNow()
+            }
         }
+    }
+
+    private func nextDailyLoopDelay() -> TimeInterval {
+        let currentTime = now()
+        if let lastFailedCheckDate {
+            let sinceFailure = max(0, currentTime.timeIntervalSince(lastFailedCheckDate))
+            if sinceFailure < failureBackoffInterval {
+                return max(1, failureBackoffInterval - sinceFailure)
+            }
+            if lastCheckDate == nil || currentTime.timeIntervalSince(lastCheckDate!) >= dailyInterval {
+                return max(1, failureBackoffInterval)
+            }
+        }
+
+        if let lastCheckDate {
+            let elapsed = max(0, currentTime.timeIntervalSince(lastCheckDate))
+            if elapsed < dailyInterval {
+                return max(1, dailyInterval - elapsed)
+            }
+        }
+
+        return max(1, dailyInterval)
     }
 }

@@ -19,7 +19,7 @@ Add the following repository secrets under **Settings > Secrets and variables > 
 | `APP_STORE_CONNECT_API_KEY_BASE64` | Yes | Base64-encoded `.p8` App Store Connect API private key (App Manager or Developer role) |
 | `APP_STORE_CONNECT_API_KEY_ID` | Yes | 10-character Key ID from App Store Connect |
 | `APP_STORE_CONNECT_API_ISSUER_ID` | Yes | Issuer UUID from App Store Connect |
-| `HOMEBREW_GITHUB_API_TOKEN` | Optional | GitHub Personal Access Token (`public_repo` scope) used by `brew bump-cask-pr` |
+| `HOMEBREW_GITHUB_API_TOKEN` | Optional | GitHub Personal Access Token (`public_repo` scope) used by `brew bump-cask-pr` (prefer a dedicated bot account rather than a personal account) |
 
 ### Exporting secrets on macOS
 
@@ -59,7 +59,7 @@ git push origin v1.0.0
 The `Release` workflow (`.github/workflows/release.yml`) automatically:
 
 - Runs unit tests (`make test`) and pipeline contract tests (`./scripts/test-release-pipeline.sh`).
-- Builds a universal (`arm64` + `x86_64`) Release app with Hardened Runtime, signs it with Developer ID, packages `Maskerade-X.Y.Z.dmg`, signs and notarizes the DMG, staples the ticket, and verifies Gatekeeper assessment (`spctl`).
+- Builds a universal (`arm64` + `x86_64`) Release app with Hardened Runtime, signs, notarizes, staples, and verifies `Maskerade.app` (`spctl`), then packages `Maskerade-X.Y.Z.dmg`, signs and notarizes the DMG, staples its ticket, and verifies Gatekeeper assessment (`spctl`).
 - Generates `update.json` (used by the built-in auto-updater via `releases/latest/download/update.json`) and renders/syntax-checks `maskerade.rb`.
 - Uploads `Maskerade-X.Y.Z.dmg`, `Maskerade-X.Y.Z.dmg.sha256`, `update.json`, and `maskerade.rb` as workflow artifacts.
 - Publishes the GitHub Release `vX.Y.Z` with generated release notes and attached DMG, SHA-256 checksum, and `update.json`.

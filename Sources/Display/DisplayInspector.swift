@@ -7,9 +7,12 @@ protocol DisplayInspecting: Sendable {
     func screen(for uuid: String) -> NSScreen?
     func screens(for uuids: Set<String>) -> [String: NSScreen]
     var isMenuBarAutoHiddenOnDesktop: Bool { get }
+    var screensHaveSeparateSpaces: Bool { get }
 }
 
 extension DisplayInspecting {
+    var screensHaveSeparateSpaces: Bool { true }
+
     func screens(for uuids: Set<String>) -> [String: NSScreen] {
         var matched: [String: NSScreen] = [:]
         matched.reserveCapacity(uuids.count)
@@ -24,8 +27,22 @@ extension DisplayInspecting {
 
 @MainActor
 struct DisplayInspector: DisplayInspecting {
+    private struct ValidScreenEntry {
+        let index: Int
+        let screen: NSScreen
+        let displayID: CGDirectDisplayID
+        let uuid: String
+        let pixelWidth: Int
+        let pixelHeight: Int
+        let scale: CGFloat
+    }
+
     var isMenuBarAutoHiddenOnDesktop: Bool {
         CFPreferencesCopyAppValue("_HIHideMenuBar" as CFString, kCFPreferencesAnyApplication) as? Bool ?? false
+    }
+
+    var screensHaveSeparateSpaces: Bool {
+        NSScreen.screensHaveSeparateSpaces
     }
 
     func connectedDisplays() -> [DisplayProfile] {
@@ -35,55 +52,94 @@ struct DisplayInspector: DisplayInspecting {
         }
 
         let mainHeight = mainScreen.frame.size.height
-        let menuBarBounds = Self.onScreenMenuBarWindowBounds()
         var seenUUIDs = Set<String>()
+        var validEntries: [ValidScreenEntry] = []
+        validEntries.reserveCapacity(screens.count)
 
-        return screens.compactMap { screen in
-            guard let displayID = Self.displayID(for: screen),
-                  let uuid = Self.displayUUID(for: displayID),
-                  seenUUIDs.insert(uuid).inserted
-            else {
-                return nil
+        for (index, screen) in screens.enumerated() {
+            guard let displayID = Self.displayID(for: screen) else {
+                Log.display.warning("Skipping screen at index \(index, privacy: .public): missing CGDirectDisplayID")
+                continue
+            }
+            guard let uuid = Self.displayUUID(for: displayID) else {
+                Log.display.warning("Skipping display \(displayID, privacy: .public): missing UUID")
+                continue
+            }
+            guard seenUUIDs.insert(uuid).inserted else {
+                Log.display.warning("Skipping duplicate display UUID \(uuid, privacy: .public)")
+                continue
+            }
+            guard CGDisplayIsActive(displayID) != 0, CGDisplayIsAsleep(displayID) == 0 else {
+                Log.display.debug("Skipping inactive or asleep display \(uuid, privacy: .public)")
+                continue
             }
 
             let frame = screen.frame
             let scale = screen.backingScaleFactor
+            guard frame.size.width.isFinite,
+                  frame.size.height.isFinite,
+                  frame.size.width > 0,
+                  frame.size.height > 0,
+                  scale.isFinite,
+                  scale > 0
+            else {
+                Log.display.debug("Skipping display \(uuid, privacy: .public) with invalid geometry or scale")
+                continue
+            }
+
             let pixelWidth = Int((frame.size.width * scale).rounded())
             let pixelHeight = Int((frame.size.height * scale).rounded())
+            guard pixelWidth > 0, pixelHeight > 0 else {
+                Log.display.debug("Skipping display \(uuid, privacy: .public) with non-positive pixel size")
+                continue
+            }
+
+            validEntries.append(
+                ValidScreenEntry(
+                    index: index,
+                    screen: screen,
+                    displayID: displayID,
+                    uuid: uuid,
+                    pixelWidth: pixelWidth,
+                    pixelHeight: pixelHeight,
+                    scale: scale
+                )
+            )
+        }
+
+        let needsMenuBarWindowBounds = validEntries.contains { entry in
+            let frame = entry.screen.frame
+            let visibleTopInset = max(0, frame.maxY - entry.screen.visibleFrame.maxY)
+            return entry.screen.safeAreaInsets.top <= 0 && visibleTopInset <= 0
+        }
+        let menuBarBounds = needsMenuBarWindowBounds ? Self.onScreenMenuBarWindowBounds() : []
+
+        return validEntries.map { entry in
             let menuBarHeightPx = DisplayProfile.computeMenuBarHeightPx(
-                frame: frame,
-                visibleFrame: screen.visibleFrame,
-                safeAreaTop: screen.safeAreaInsets.top,
-                backingScaleFactor: scale,
+                frame: entry.screen.frame,
+                visibleFrame: entry.screen.visibleFrame,
+                safeAreaTop: entry.screen.safeAreaInsets.top,
+                backingScaleFactor: entry.scale,
                 mainScreenHeight: mainHeight,
                 menuBarWindowBounds: menuBarBounds
             )
 
             return DisplayProfile(
-                displayID: displayID,
-                uuid: uuid,
-                localizedName: screen.localizedName,
-                pixelWidth: pixelWidth,
-                pixelHeight: pixelHeight,
-                backingScaleFactor: scale,
+                displayID: entry.displayID,
+                uuid: entry.uuid,
+                localizedName: entry.screen.localizedName,
+                pixelWidth: entry.pixelWidth,
+                pixelHeight: entry.pixelHeight,
+                backingScaleFactor: entry.scale,
                 menuBarHeightPx: menuBarHeightPx,
-                isBuiltIn: CGDisplayIsBuiltin(displayID) != 0
+                isBuiltIn: CGDisplayIsBuiltin(entry.displayID) != 0,
+                isPrimary: entry.index == 0
             )
         }
     }
 
     func screen(for uuid: String) -> NSScreen? {
-        for screen in NSScreen.screens {
-            guard let displayID = Self.displayID(for: screen),
-                  let screenUUID = Self.displayUUID(for: displayID)
-            else {
-                continue
-            }
-            if screenUUID == uuid {
-                return screen
-            }
-        }
-        return nil
+        screens(for: [uuid])[uuid]
     }
 
     func screens(for uuids: Set<String>) -> [String: NSScreen] {
@@ -118,13 +174,23 @@ struct DisplayInspector: DisplayInspecting {
                 continue
             }
 
-            let ownerName = info[kCGWindowOwnerName as String] as? String
-            guard ownerName == nil || ownerName == "Window Server" || ownerName == "WindowServer" else {
+            let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
+            guard alpha.isFinite, alpha > 0 else {
+                continue
+            }
+
+            guard let ownerName = info[kCGWindowOwnerName as String] as? String,
+                  ownerName == "Window Server" || ownerName == "WindowServer"
+            else {
                 continue
             }
 
             guard let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
                   let rect = CGRect(dictionaryRepresentation: boundsDict),
+                  rect.origin.x.isFinite,
+                  rect.origin.y.isFinite,
+                  rect.size.width.isFinite,
+                  rect.size.height.isFinite,
                   rect.size.height > 0,
                   rect.size.height <= DisplayProfile.maxMenuBarHeightPoints
             else {

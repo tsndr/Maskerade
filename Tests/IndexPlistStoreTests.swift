@@ -676,6 +676,151 @@ final class IndexPlistStoreTests: XCTestCase {
         XCTAssertEqual(Set(wakeState.imageURLStrings), Set([extA.absoluteString, extB.absoluteString, extC.absoluteString]))
     }
 
+    func testLargeRandomShuffleMultisetMatchingAndConsistentOrderAcrossSpaces() throws {
+        try writeFixturePlist(
+            systemDefaultURL: URL(fileURLWithPath: "/System/Library/Default.heic"),
+            displayUUIDs: ["UUID-A"],
+            spaces: [
+                "SPACE-1": ["UUID-A"],
+                "SPACE-2": ["UUID-A"],
+                "SPACE-3": ["UUID-A"],
+                "SPACE-4": ["UUID-A"],
+                "SPACE-5": ["UUID-A"],
+            ]
+        )
+
+        let realFile = tempDir.appendingPathComponent("symlink_target.png")
+        try Data("x".utf8).write(to: realFile)
+        let symlinkFile = tempDir.appendingPathComponent("symlink_alias.png")
+        try FileManager.default.createSymbolicLink(at: symlinkFile, withDestinationURL: realFile)
+
+        var urls = (0..<119).map { URL(fileURLWithPath: "/tmp/shuffle_\($0).png") }
+        urls.append(realFile)
+
+        let store = IndexPlistStore(plistURL: plistURL)
+        let settings = ShuffleSettings(interval: .every15Minutes, order: .random)
+        let assignment: [String: DisplayWallpaperAssignment] = [
+            "UUID-A": .shuffle(urls: urls, settings: settings),
+        ]
+
+        XCTAssertEqual(try store.apply(assignments: assignment, force: false), .updated)
+        XCTAssertTrue(try store.isInSync(assignments: assignment))
+        XCTAssertEqual(try store.apply(assignments: assignment, force: false), .alreadyInSync)
+
+        // All Spaces and Displays must share the exact same randomized choice order.
+        let root = try readRawPlist()
+        let displays = try XCTUnwrap(root["Displays"] as? NSDictionary)
+        let displayState = try XCTUnwrap(
+            IndexPlistStore.extractDesktopState(from: try XCTUnwrap(displays["UUID-A"] as? NSDictionary))
+        )
+        let spaces = try XCTUnwrap(root["Spaces"] as? NSDictionary)
+        for key in ["SPACE-1", "SPACE-2", "SPACE-3", "SPACE-4", "SPACE-5"] {
+            let space = try XCTUnwrap(spaces[key] as? NSDictionary)
+            let spaceDisplays = try XCTUnwrap(space["Displays"] as? NSDictionary)
+            let spaceEntry = try XCTUnwrap(spaceDisplays["UUID-A"] as? NSDictionary)
+            let spaceState = try XCTUnwrap(IndexPlistStore.extractDesktopState(from: spaceEntry))
+            XCTAssertEqual(spaceState.imageURLStrings, displayState.imageURLStrings, "Order diverged in \(key)")
+        }
+
+        // Lazy symlink canonical matching succeeds when target uses a symlink alias.
+        var symlinkedURLs = urls
+        symlinkedURLs[symlinkedURLs.count - 1] = symlinkFile
+        XCTAssertTrue(try store.isInSync(assignments: ["UUID-A": .shuffle(urls: symlinkedURLs, settings: settings)]))
+
+        // Swapping one URL breaks multiset equality.
+        var mutatedURLs = urls
+        mutatedURLs[0] = URL(fileURLWithPath: "/tmp/different.png")
+        XCTAssertFalse(try store.isInSync(assignments: ["UUID-A": .shuffle(urls: mutatedURLs, settings: settings)]))
+    }
+
+    func testRestoreBackupDoesNotDeleteDirectoryAtBackupURL() throws {
+        let originalURL = URL(fileURLWithPath: "/System/Library/Original.heic")
+        try writeFixturePlist(
+            systemDefaultURL: originalURL,
+            displayUUIDs: ["UUID-A"],
+            spaces: ["SPACE-1": ["UUID-A"]]
+        )
+        let originalData = try Data(contentsOf: plistURL)
+
+        let directoryAtBackupURL = tempDir.appendingPathComponent("NotABackupFile", isDirectory: true)
+        try FileManager.default.createDirectory(at: directoryAtBackupURL, withIntermediateDirectories: true)
+        let sentinelFile = directoryAtBackupURL.appendingPathComponent("keep.txt")
+        try Data("important".utf8).write(to: sentinelFile)
+
+        // Place valid backup at legacyBackupURL alongside the directory at backupURL.
+        let legacyBackupURL = tempDir.appendingPathComponent("Index.plist.maskerade.bak", isDirectory: false)
+        try originalData.write(to: legacyBackupURL)
+
+        // Mutate Index.plist so we can verify restore actually overwrote it.
+        let modifiedURL = URL(fileURLWithPath: "/tmp/modified.png")
+        try writeFixturePlist(
+            systemDefaultURL: modifiedURL,
+            displayUUIDs: ["UUID-A"],
+            spaces: ["SPACE-1": ["UUID-A"]]
+        )
+
+        let store = IndexPlistStore(plistURL: plistURL, backupURL: directoryAtBackupURL)
+        XCTAssertTrue(store.hasBackup)
+        try store.restoreBackup()
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacyBackupURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: directoryAtBackupURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sentinelFile.path))
+
+        let restoredRoot = try readRawPlist()
+        let displays = try XCTUnwrap(restoredRoot["Displays"] as? NSDictionary)
+        XCTAssertEqual(
+            IndexPlistStore.extractImageURLString(from: try XCTUnwrap(displays["UUID-A"] as? NSDictionary)),
+            originalURL.absoluteString
+        )
+    }
+
+    func testRestoreBackupRejectsInvalidSchemaAndPreservesPosixPermissions() throws {
+        let originalURL = URL(fileURLWithPath: "/System/Library/Original.heic")
+        try writeFixturePlist(
+            systemDefaultURL: originalURL,
+            displayUUIDs: ["UUID-A"],
+            spaces: ["SPACE-1": ["UUID-A"]]
+        )
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: plistURL.path)
+        let originalData = try Data(contentsOf: plistURL)
+
+        // Invalid schema backup must throw without touching Index.plist or removing the backup.
+        let badBackupURL = tempDir.appendingPathComponent("bad.bak")
+        let badBackupData = try PropertyListSerialization.data(
+            fromPropertyList: ["Unexpected": true],
+            format: .binary,
+            options: 0
+        )
+        try badBackupData.write(to: badBackupURL)
+
+        let badStore = IndexPlistStore(plistURL: plistURL, backupURL: badBackupURL)
+        XCTAssertThrowsError(try badStore.restoreBackup()) { error in
+            guard case .invalidSchema = error as? IndexPlistStoreError else {
+                XCTFail("Expected invalidSchema error, got \(error)")
+                return
+            }
+        }
+        XCTAssertEqual(try Data(contentsOf: plistURL), originalData)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: badBackupURL.path))
+
+        // Valid apply and restore must preserve existing 0o600 POSIX permissions on Index.plist.
+        let store = IndexPlistStore(plistURL: plistURL)
+        let targetURL = URL(fileURLWithPath: "/tmp/masked.png")
+        XCTAssertEqual(try store.apply(assignments: ["UUID-A": targetURL], force: false), .updated)
+
+        let permsAfterApply = try XCTUnwrap(
+            FileManager.default.attributesOfItem(atPath: plistURL.path)[.posixPermissions] as? NSNumber
+        ).uint16Value & 0o777
+        XCTAssertEqual(permsAfterApply, 0o600)
+
+        try store.restoreBackup()
+        let permsAfterRestore = try XCTUnwrap(
+            FileManager.default.attributesOfItem(atPath: plistURL.path)[.posixPermissions] as? NSNumber
+        ).uint16Value & 0o777
+        XCTAssertEqual(permsAfterRestore, 0o600)
+    }
+
     // MARK: - Helpers
 
     private func writeRawPlist(_ root: [String: Any]) throws {

@@ -9,7 +9,14 @@ final class PopoverScreenshotGeneratorTests: XCTestCase {
     @MainActor
     func testGeneratePopoverScreenshots() throws {
         guard ProcessInfo.processInfo.environment["MASKERADE_GENERATE_SCREENSHOTS"] == "1" else {
-            return
+            throw XCTSkip("Opt-in screenshot generator; run via make screenshots")
+        }
+
+        let suite = "dev.tsndr.maskerade.screenshot"
+        let defaults = UserDefaults(suiteName: suite) ?? .standard
+        defaults.removePersistentDomain(forName: suite)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
         }
 
         let projectRoot = URL(fileURLWithPath: #filePath)
@@ -45,7 +52,8 @@ final class PopoverScreenshotGeneratorTests: XCTestCase {
         let coordinator = makeShowcaseCoordinator(
             twilight: twilightImage,
             daylight: daylightImage,
-            solar: solarImage
+            solar: solarImage,
+            userDefaults: defaults
         )
 
         try renderScreenshot(
@@ -69,11 +77,9 @@ final class PopoverScreenshotGeneratorTests: XCTestCase {
     private func makeShowcaseCoordinator(
         twilight: NSImage,
         daylight: NSImage,
-        solar: NSImage
+        solar: NSImage,
+        userDefaults: UserDefaults
     ) -> WallpaperCoordinator {
-        let suite = "dev.tsndr.maskerade.screenshot"
-        let defaults = UserDefaults(suiteName: suite) ?? .standard
-        defaults.removePersistentDomain(forName: suite)
 
         let builtIn = DisplayProfile(
             displayID: 1,
@@ -107,7 +113,7 @@ final class PopoverScreenshotGeneratorTests: XCTestCase {
             customThumbnails: [
                 ("solar", "solar-dusk.jpg", solar),
             ],
-            userDefaults: defaults
+            userDefaults: userDefaults
         )
     }
 

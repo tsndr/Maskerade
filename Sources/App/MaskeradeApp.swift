@@ -3,29 +3,62 @@ import SwiftUI
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    let coordinator = WallpaperCoordinator()
-    let updateManager = UpdateManager()
+    private static var isRunningTests: Bool {
+        ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+    }
+
+    private var _coordinator: WallpaperCoordinator?
+    private var _updateManager: UpdateManager?
+
+    var coordinator: WallpaperCoordinator? {
+        guard !Self.isRunningTests else { return nil }
+        if let existing = _coordinator {
+            return existing
+        }
+        let created = WallpaperCoordinator()
+        _coordinator = created
+        return created
+    }
+
+    var updateManager: UpdateManager? {
+        guard !Self.isRunningTests else { return nil }
+        if let existing = _updateManager {
+            return existing
+        }
+        let created = UpdateManager()
+        _updateManager = created
+        return created
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else {
+        guard let coordinator, let updateManager else {
             return
         }
         coordinator.start()
         updateManager.start()
-        if coordinator.hideMenuBarIcon && !coordinator.launchAtLogin {
+        if coordinator.hideMenuBarIcon && !Self.wasLaunchedAsLoginItem() {
             coordinator.handleAppReopen()
         }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        updateManager.stop()
-        coordinator.stop()
+        _updateManager?.stop()
+        _coordinator?.stop()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        guard let coordinator, let updateManager else {
+            return false
+        }
         coordinator.handleAppReopen()
         updateManager.checkIfInvokedIntervalElapsed()
         return true
+    }
+
+    private static func wasLaunchedAsLoginItem() -> Bool {
+        NSAppleEventManager.shared().currentAppleEvent?
+            .paramDescriptor(forKeyword: keyAEPropData)?
+            .enumCodeValue == keyAELaunchedAsLogInItem
     }
 }
 
@@ -34,15 +67,25 @@ struct MaskeradeApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
     var body: some Scene {
-        @Bindable var coordinator = appDelegate.coordinator
-
         MenuBarExtra(
             "Maskerade",
             systemImage: "rectangle.topthird.inset.filled",
-            isInserted: $coordinator.isMenuBarIconVisible
+            isInserted: menuBarIconVisibilityBinding
         ) {
-            MenuBarView(coordinator: coordinator, updateManager: appDelegate.updateManager)
+            if let coordinator = appDelegate.coordinator,
+               let updateManager = appDelegate.updateManager
+            {
+                MenuBarView(coordinator: coordinator, updateManager: updateManager)
+            }
         }
         .menuBarExtraStyle(.window)
+    }
+
+    @MainActor
+    private var menuBarIconVisibilityBinding: Binding<Bool> {
+        Binding(
+            get: { appDelegate.coordinator?.isMenuBarIconVisible ?? false },
+            set: { appDelegate.coordinator?.isMenuBarIconVisible = $0 }
+        )
     }
 }

@@ -19,6 +19,15 @@ enum MenuBarWindowPositioner {
         return min(max(idealX, minX), maxX).rounded()
     }
 
+    static func clampedOriginY(
+        currentY: CGFloat,
+        visibleFrame: CGRect,
+        margin: CGFloat = 8
+    ) -> CGFloat {
+        let minY = (visibleFrame.minY + margin).rounded()
+        return currentY < minY ? minY : currentY
+    }
+
     static func matchingStatusItemFrame(
         from statusItemFrames: [CGRect],
         on screenFrame: CGRect,
@@ -29,7 +38,7 @@ enum MenuBarWindowPositioner {
                 && frame.height > 0
                 && frame.midX >= screenFrame.minX
                 && frame.midX <= screenFrame.maxX
-                && frame.maxY <= screenFrame.maxY + 2
+                && frame.minY <= screenFrame.maxY + 4
                 && frame.minY >= screenFrame.maxY - 120
         }
 
@@ -48,60 +57,89 @@ struct MenuBarWindowCenteringView: NSViewRepresentable {
 
     @MainActor
     final class PositioningView: NSView {
+        private static let deferredPositionTaskKey = "deferredPosition"
+
+        private let cleanup = CleanupBag()
         private var isRepositioning = false
+        private var anchoredIconFrame: CGRect?
+        private var anchoredScreenFrame: CGRect?
 
         deinit {
-            NotificationCenter.default.removeObserver(self)
+            cleanup.cancelAndRemoveAll()
         }
 
         override func viewWillMove(toWindow newWindow: NSWindow?) {
-            NotificationCenter.default.removeObserver(self)
+            stopObserving()
             super.viewWillMove(toWindow: newWindow)
         }
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            guard let window else { return }
+            guard let window else {
+                stopObserving()
+                return
+            }
 
             observe(window)
-            centerWindowIfNeeded(window)
+            centerWindowIfNeeded(window, refreshAnchor: true)
 
-            DispatchQueue.main.async { [weak self, weak window] in
-                MainActor.assumeIsolated {
-                    guard let self, let window, self.window === window else { return }
-                    self.centerWindowIfNeeded(window)
-                }
+            let task = Task { @MainActor [weak self, weak window] in
+                await Task.yield()
+                guard !Task.isCancelled, let self, let window, self.window === window else { return }
+                self.centerWindowIfNeeded(window, refreshAnchor: self.anchoredIconFrame == nil)
             }
+            cleanup.setTask(task, forKey: Self.deferredPositionTaskKey)
+        }
+
+        private func stopObserving() {
+            cleanup.cancelAndRemoveAll()
+            anchoredIconFrame = nil
+            anchoredScreenFrame = nil
         }
 
         private func observe(_ window: NSWindow) {
+            stopObserving()
             let center = NotificationCenter.default
-            center.removeObserver(self)
-            let names: [Notification.Name] = [
+
+            let anchorRefreshNames: [Notification.Name] = [
                 NSWindow.didBecomeKeyNotification,
-                NSWindow.didMoveNotification,
-                NSWindow.didResizeNotification,
                 NSWindow.didChangeScreenNotification,
             ]
-            for name in names {
-                center.addObserver(
-                    self,
-                    selector: #selector(handleWindowNotification(_:)),
-                    name: name,
-                    object: window
-                )
+            for name in anchorRefreshNames {
+                let token = center.addObserver(
+                    forName: name,
+                    object: window,
+                    queue: .main
+                ) { [weak self, weak window] _ in
+                    Task { @MainActor [weak self, weak window] in
+                        guard let self, let window, self.window === window else { return }
+                        self.centerWindowIfNeeded(window, refreshAnchor: true)
+                    }
+                }
+                cleanup.addObserver(center: center, token: token)
+            }
+
+            let repositionOnlyNames: [Notification.Name] = [
+                NSWindow.didMoveNotification,
+                NSWindow.didResizeNotification,
+            ]
+            for name in repositionOnlyNames {
+                let token = center.addObserver(
+                    forName: name,
+                    object: window,
+                    queue: .main
+                ) { [weak self, weak window] _ in
+                    Task { @MainActor [weak self, weak window] in
+                        guard let self, let window, self.window === window else { return }
+                        self.centerWindowIfNeeded(window, refreshAnchor: false)
+                    }
+                }
+                cleanup.addObserver(center: center, token: token)
             }
         }
 
-        @objc private func handleWindowNotification(_ notification: Notification) {
-            guard let window = notification.object as? NSWindow, window === self.window else {
-                return
-            }
-            centerWindowIfNeeded(window)
-        }
-
-        private func centerWindowIfNeeded(_ window: NSWindow) {
-            guard !isRepositioning, window.frame.width > 0 else { return }
+        private func centerWindowIfNeeded(_ window: NSWindow, refreshAnchor: Bool) {
+            guard !isRepositioning, window.level != .normal, window.frame.width > 0 else { return }
             isRepositioning = true
             defer { isRepositioning = false }
 
@@ -114,8 +152,44 @@ struct MenuBarWindowCenteringView: NSViewRepresentable {
                 return
             }
 
+            let iconFrame: CGRect
+            if !refreshAnchor,
+               let cachedFrame = anchoredIconFrame,
+               anchoredScreenFrame == targetScreen.frame
+            {
+                iconFrame = cachedFrame
+            } else {
+                guard let resolvedFrame = resolveStatusItemFrame(for: window, on: targetScreen) else {
+                    Log.ui.debug("No matching status bar window found for screen \(targetScreen.localizedName, privacy: .public)")
+                    return
+                }
+                anchoredIconFrame = resolvedFrame
+                anchoredScreenFrame = targetScreen.frame
+                iconFrame = resolvedFrame
+            }
+
+            let visibleFrame = targetScreen.visibleFrame
+            let targetX = MenuBarWindowPositioner.centeredOriginX(
+                iconFrame: iconFrame,
+                windowWidth: window.frame.width,
+                screenFrame: visibleFrame
+            )
+            let targetY = MenuBarWindowPositioner.clampedOriginY(
+                currentY: window.frame.origin.y,
+                visibleFrame: visibleFrame
+            )
+
+            if abs(window.frame.origin.x - targetX) >= 0.5 || abs(window.frame.origin.y - targetY) >= 0.5 {
+                window.setFrameOrigin(NSPoint(x: targetX, y: targetY))
+            }
+        }
+
+        private func resolveStatusItemFrame(for window: NSWindow, on targetScreen: NSScreen) -> CGRect? {
             let statusBarWindows = (NSApp?.windows ?? []).filter { candidate in
                 candidate !== window
+                    && candidate.isVisible
+                    && candidate.isOnActiveSpace
+                    && candidate.alphaValue > 0
                     && NSStringFromClass(type(of: candidate)).contains("StatusBarWindow")
                     && candidate.frame.width > 0
                     && candidate.frame.height > 0
@@ -124,23 +198,11 @@ struct MenuBarWindowCenteringView: NSViewRepresentable {
             let sameScreenCandidates = statusBarWindows.filter { $0.screen == targetScreen }
             let candidates = sameScreenCandidates.isEmpty ? statusBarWindows : sameScreenCandidates
 
-            guard let iconFrame = MenuBarWindowPositioner.matchingStatusItemFrame(
+            return MenuBarWindowPositioner.matchingStatusItemFrame(
                 from: candidates.map(\.frame),
                 on: targetScreen.frame,
                 mouseLocation: NSEvent.mouseLocation
-            ) else {
-                return
-            }
-
-            let targetX = MenuBarWindowPositioner.centeredOriginX(
-                iconFrame: iconFrame,
-                windowWidth: window.frame.width,
-                screenFrame: targetScreen.frame
             )
-
-            if abs(window.frame.origin.x - targetX) >= 0.5 {
-                window.setFrameOrigin(NSPoint(x: targetX, y: window.frame.origin.y))
-            }
         }
     }
 }

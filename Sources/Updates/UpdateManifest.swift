@@ -1,5 +1,28 @@
 import Foundation
 
+private func parseVersionComponents(_ raw: String, allowedCounts: ClosedRange<Int>) -> [Int]? {
+    let parts = raw.split(separator: ".", omittingEmptySubsequences: false)
+    guard allowedCounts.contains(parts.count) else { return nil }
+
+    var values: [Int] = []
+    values.reserveCapacity(parts.count)
+
+    for part in parts {
+        guard !part.isEmpty, part.allSatisfy(\.isASCII), part.allSatisfy(\.isNumber) else {
+            return nil
+        }
+        if part.count > 1, part.first == "0" {
+            return nil
+        }
+        guard let value = Int(part), value >= 0 else {
+            return nil
+        }
+        values.append(value)
+    }
+
+    return values
+}
+
 struct SemanticVersion: Comparable, Equatable, Hashable, Sendable, CustomStringConvertible {
     let major: Int
     let minor: Int
@@ -16,25 +39,9 @@ struct SemanticVersion: Comparable, Equatable, Hashable, Sendable, CustomStringC
     }
 
     init?(strict raw: String) {
-        let parts = raw.split(separator: ".", omittingEmptySubsequences: false)
-        guard parts.count == 3 else { return nil }
-
-        var values: [Int] = []
-        values.reserveCapacity(3)
-
-        for part in parts {
-            guard !part.isEmpty, part.allSatisfy(\.isASCII), part.allSatisfy(\.isNumber) else {
-                return nil
-            }
-            if part.count > 1, part.first == "0" {
-                return nil
-            }
-            guard let value = Int(part), value >= 0 else {
-                return nil
-            }
-            values.append(value)
+        guard let values = parseVersionComponents(raw, allowedCounts: 3...3) else {
+            return nil
         }
-
         self.major = values[0]
         self.minor = values[1]
         self.patch = values[2]
@@ -69,25 +76,9 @@ struct SystemVersion: Comparable, Equatable, Hashable, Sendable, CustomStringCon
     }
 
     init?(raw: String) {
-        let parts = raw.split(separator: ".", omittingEmptySubsequences: false)
-        guard parts.count == 2 || parts.count == 3 else { return nil }
-
-        var values: [Int] = []
-        values.reserveCapacity(parts.count)
-
-        for part in parts {
-            guard !part.isEmpty, part.allSatisfy(\.isASCII), part.allSatisfy(\.isNumber) else {
-                return nil
-            }
-            if part.count > 1, part.first == "0" {
-                return nil
-            }
-            guard let value = Int(part), value >= 0 else {
-                return nil
-            }
-            values.append(value)
+        guard let values = parseVersionComponents(raw, allowedCounts: 2...3) else {
+            return nil
         }
-
         self.major = values[0]
         self.minor = values[1]
         self.patch = values.count == 3 ? values[2] : 0
@@ -100,7 +91,7 @@ struct SystemVersion: Comparable, Equatable, Hashable, Sendable, CustomStringCon
     }
 }
 
-struct AppVersionInfo: Equatable, Sendable {
+struct AppVersionInfo: Equatable, Hashable, Sendable {
     let version: SemanticVersion
     let build: Int
 
@@ -169,11 +160,15 @@ enum UpdateManifestValidator {
     static let manifestURL = URL(
         string: "https://github.com/\(repoOwner)/\(repoName)/releases/latest/download/update.json"
     )!
-    static let releasesFallbackURL = URL(
-        string: "https://github.com/\(repoOwner)/\(repoName)/releases/latest"
-    )!
     static let maxManifestBytes = 64 * 1024
     static let maxDownloadBytes: Int64 = 100 * 1024 * 1024
+
+    private static let allowedGitHubPathPrefix = "/\(repoOwner.lowercased())/\(repoName.lowercased())/releases/"
+    private static let allowedReleaseAssetHosts: Set<String> = [
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "github-releases.githubusercontent.com",
+    ]
 
     private struct RawManifest: Decodable {
         let version: String
@@ -288,8 +283,17 @@ enum UpdateManifestValidator {
         }
 
         if host == "github.com" {
+            let rawPath = url.path(percentEncoded: true).lowercased()
+            let standardizedPath = url.standardized.path(percentEncoded: false).lowercased()
+            guard !rawPath.contains(".."),
+                  !rawPath.contains("%2e"),
+                  standardizedPath.hasPrefix(allowedGitHubPathPrefix)
+            else {
+                return false
+            }
             return true
         }
-        return host.hasSuffix(".githubusercontent.com")
+
+        return allowedReleaseAssetHosts.contains(host)
     }
 }

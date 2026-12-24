@@ -262,6 +262,32 @@ final class WallpaperApplierTests: XCTestCase {
         XCTAssertEqual(restartCount.withLock { $0 }, 1)
     }
 
+    func testRestoreBackupErrorDoesNotClearCacheOrRestartAgent() async throws {
+        let clearedCount = OSAllocatedUnfairLock(initialState: 0)
+        let restartCount = OSAllocatedUnfairLock(initialState: 0)
+
+        let applier = WallpaperApplier(
+            indexPlistStore: IndexPlistStore(plistURL: plistURL),
+            wallpaperCacheDirectory: cacheDir,
+            restartAgent: {
+                restartCount.withLock { $0 += 1 }
+            },
+            clearCache: { _ in
+                clearedCount.withLock { $0 += 1 }
+            }
+        )
+
+        do {
+            try await applier.restoreBackup()
+            XCTFail("Expected backupNotFound error")
+        } catch let error as IndexPlistStoreError {
+            XCTAssertEqual(error, .backupNotFound)
+        }
+
+        XCTAssertEqual(clearedCount.withLock { $0 }, 0)
+        XCTAssertEqual(restartCount.withLock { $0 }, 0)
+    }
+
     func testClearWallpaperAgentCacheRemovesFilesAndSubdirectoriesInCacheDirectory() async throws {
         try writeFixturePlist(
             initialURL: URL(fileURLWithPath: "/System/Library/Default.heic"),
@@ -346,7 +372,147 @@ final class WallpaperApplierTests: XCTestCase {
         XCTAssertEqual(newSpaceRecorder.appliedURLs, [img1])
     }
 
+    @MainActor
+    func testForceReloadUsesDedicatedTempDirectoryAndLeavesRenderedClean() throws {
+        guard let screen = NSScreen.screens.first else {
+            throw XCTSkip("No NSScreen available in test environment")
+        }
+
+        let renderedDir = tempDir.appendingPathComponent("Rendered", isDirectory: true)
+        try FileManager.default.createDirectory(at: renderedDir, withIntermediateDirectories: true)
+        let targetURL = renderedDir.appendingPathComponent("abcd1234_1920x1080_s2_b48_r16.3.png")
+        try Data("image-data".utf8).write(to: targetURL)
+
+        let recorder = DesktopApplyRecorder()
+        var hopExistedDuringApply = false
+        let inspector = MockDisplayInspector(screensByUUID: ["UUID-A": screen])
+
+        let applier = WallpaperApplier(
+            indexPlistStore: IndexPlistStore(plistURL: plistURL),
+            wallpaperCacheDirectory: cacheDir,
+            displayInspector: inspector,
+            desktopImageURLForScreen: { _ in targetURL },
+            setDesktopImage: { url, _, _ in
+                if recorder.appliedURLs.isEmpty {
+                    hopExistedDuringApply = FileManager.default.fileExists(atPath: url.path)
+                }
+                recorder.appliedURLs.append(url)
+            }
+        )
+
+        let failed = applier.applyActiveSpace(assignments: ["UUID-A": targetURL], force: true)
+        XCTAssertTrue(failed.isEmpty)
+        XCTAssertEqual(recorder.appliedURLs.count, 2)
+
+        let hopURL = recorder.appliedURLs[0]
+        XCTAssertTrue(hopExistedDuringApply)
+        XCTAssertEqual(
+            hopURL.standardizedFileURL.deletingLastPathComponent(),
+            WallpaperApplier.reloadHopDirectory.standardizedFileURL
+        )
+        XCTAssertEqual(recorder.appliedURLs[1], targetURL)
+
+        // Hop file is removed after final apply succeeds, and Rendered/ never gets any .reload-* files.
+        XCTAssertFalse(FileManager.default.fileExists(atPath: hopURL.path))
+        let renderedItems = try FileManager.default.contentsOfDirectory(
+            at: renderedDir,
+            includingPropertiesForKeys: nil
+        ).map(\.lastPathComponent)
+        XCTAssertEqual(renderedItems, [targetURL.lastPathComponent])
+        XCTAssertFalse(renderedItems.contains { $0.hasPrefix(".reload-") })
+    }
+
+    func testWallpaperApplySerializerFIFOOrderingAndCancellation() async throws {
+        let serializer = WallpaperApplySerializer()
+        let order = OSAllocatedUnfairLock(initialState: [Int]())
+
+        let gate = AsyncGate()
+        let started1 = AsyncGate()
+
+        let task1 = Task {
+            try await serializer.run {
+                order.withLock { $0.append(1) }
+                await started1.signal()
+                await gate.wait()
+                return 1
+            }
+        }
+
+        await started1.wait()
+
+        // Queue tasks deterministically so waiter order is strictly [task2, task3, task4].
+        let task2 = Task {
+            try await serializer.run {
+                order.withLock { $0.append(2) }
+                return 2
+            }
+        }
+        while await serializer.waiterCount < 1 {
+            await Task.yield()
+        }
+
+        let task3 = Task {
+            try await serializer.run {
+                order.withLock { $0.append(3) }
+                return 3
+            }
+        }
+        while await serializer.waiterCount < 2 {
+            await Task.yield()
+        }
+
+        let task4 = Task {
+            try await serializer.run {
+                order.withLock { $0.append(4) }
+                return 4
+            }
+        }
+        while await serializer.waiterCount < 3 {
+            await Task.yield()
+        }
+
+        task2.cancel()
+
+        do {
+            _ = try await task2.value
+            XCTFail("Expected task2 to throw CancellationError")
+        } catch is CancellationError {
+            // Expected: cancelled waiter fails immediately without waiting for task1.
+        }
+
+        await gate.signal()
+
+        let r1 = try await task1.value
+        let r3 = try await task3.value
+        let r4 = try await task4.value
+        XCTAssertEqual(r1, 1)
+        XCTAssertEqual(r3, 3)
+        XCTAssertEqual(r4, 4)
+        XCTAssertEqual(order.withLock { $0 }, [1, 3, 4])
+    }
+
     // MARK: - Helpers
+
+    private actor AsyncGate {
+        private var isSignaled = false
+        private var waiters: [CheckedContinuation<Void, Never>] = []
+
+        func signal() {
+            isSignaled = true
+            let current = waiters
+            waiters.removeAll()
+            for waiter in current {
+                waiter.resume()
+            }
+        }
+
+        func wait() async {
+            if isSignaled { return }
+            await withCheckedContinuation { continuation in
+                waiters.append(continuation)
+            }
+        }
+    }
 
     @MainActor
     private final class MockDisplayInspector: DisplayInspecting {

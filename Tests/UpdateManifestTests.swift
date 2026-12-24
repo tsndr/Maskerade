@@ -113,14 +113,22 @@ final class UpdateManifestTests: XCTestCase {
 
     func testRedirectAllowlist() {
         XCTAssertTrue(UpdateManifestValidator.isAllowedRedirectURL(URL(string: "https://github.com/tsndr/Maskerade/releases/download/v1.0.0/Maskerade-1.0.0.dmg")!))
+        XCTAssertTrue(UpdateManifestValidator.isAllowedRedirectURL(URL(string: "https://github.com/TSNDR/maskerade/releases/latest/download/update.json")!))
         XCTAssertTrue(UpdateManifestValidator.isAllowedRedirectURL(URL(string: "https://objects.githubusercontent.com/github-production-release-asset-123/asset")!))
         XCTAssertTrue(UpdateManifestValidator.isAllowedRedirectURL(URL(string: "https://release-assets.githubusercontent.com/file")!))
+        XCTAssertTrue(UpdateManifestValidator.isAllowedRedirectURL(URL(string: "https://github-releases.githubusercontent.com/file")!))
 
-        XCTAssertFalse(UpdateManifestValidator.isAllowedRedirectURL(URL(string: "http://github.com/tsndr/Maskerade")!))
+        XCTAssertFalse(UpdateManifestValidator.isAllowedRedirectURL(URL(string: "http://github.com/tsndr/Maskerade/releases/latest")!))
+        XCTAssertFalse(UpdateManifestValidator.isAllowedRedirectURL(URL(string: "https://github.com/other/Maskerade/releases/download/v1.0.0/file.dmg")!))
+        XCTAssertFalse(UpdateManifestValidator.isAllowedRedirectURL(URL(string: "https://github.com/tsndr/Maskerade/blob/main/README.md")!))
+        XCTAssertFalse(UpdateManifestValidator.isAllowedRedirectURL(URL(string: "https://github.com/tsndr/Maskerade/releases/../../other/repo/file")!))
+        XCTAssertFalse(UpdateManifestValidator.isAllowedRedirectURL(URL(string: "https://github.com/tsndr/Maskerade/releases/%2e%2e/blob/main/file")!))
+        XCTAssertFalse(UpdateManifestValidator.isAllowedRedirectURL(URL(string: "https://raw.githubusercontent.com/tsndr/Maskerade/main/file")!))
+        XCTAssertFalse(UpdateManifestValidator.isAllowedRedirectURL(URL(string: "https://user-images.githubusercontent.com/file")!))
         XCTAssertFalse(UpdateManifestValidator.isAllowedRedirectURL(URL(string: "https://evil.com/asset")!))
         XCTAssertFalse(UpdateManifestValidator.isAllowedRedirectURL(URL(string: "https://notgithubusercontent.com/asset")!))
-        XCTAssertFalse(UpdateManifestValidator.isAllowedRedirectURL(URL(string: "https://github.com:8443/asset")!))
-        XCTAssertFalse(UpdateManifestValidator.isAllowedRedirectURL(URL(string: "https://user:pass@github.com/asset")!))
+        XCTAssertFalse(UpdateManifestValidator.isAllowedRedirectURL(URL(string: "https://github.com:8443/tsndr/Maskerade/releases/file")!))
+        XCTAssertFalse(UpdateManifestValidator.isAllowedRedirectURL(URL(string: "https://user:pass@github.com/tsndr/Maskerade/releases/file")!))
     }
 
     private func makeManifestData(

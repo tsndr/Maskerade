@@ -1,10 +1,8 @@
 import AppKit
 import CoreGraphics
 import Foundation
-import ImageIO
 import os
 import ServiceManagement
-import UniformTypeIdentifiers
 import XCTest
 @testable import Maskerade
 
@@ -24,14 +22,17 @@ private struct MockTestError: LocalizedError, Equatable, Sendable {
 private final class MockDisplayInspector: DisplayInspecting {
     var displays: [DisplayProfile]
     var isMenuBarAutoHiddenOnDesktop: Bool
+    var screensHaveSeparateSpaces: Bool
     var connectedDisplaysCallCount: Int = 0
 
     init(
         displays: [DisplayProfile] = [],
-        isMenuBarAutoHiddenOnDesktop: Bool = false
+        isMenuBarAutoHiddenOnDesktop: Bool = false,
+        screensHaveSeparateSpaces: Bool = true
     ) {
         self.displays = displays
         self.isMenuBarAutoHiddenOnDesktop = isMenuBarAutoHiddenOnDesktop
+        self.screensHaveSeparateSpaces = screensHaveSeparateSpaces
     }
 
     func connectedDisplays() -> [DisplayProfile] {
@@ -156,6 +157,8 @@ private final class MockWallpaperApplier: WallpaperApplying, Sendable {
         var setsBackupOnApply: Bool = false
         var nextApplyMode: WallpaperApplyMode = .indexPlistUpdated
         var restoreError: MockTestError?
+        var onRestore: (@Sendable () async -> Void)?
+        var catchUpReturnUUIDs: Set<String> = []
         var applyCalls: [ApplyCall] = []
         var catchUpCalls: [ApplyCall] = []
         var activeSpaceCalls: [([String: URL], Bool)] = []
@@ -188,7 +191,9 @@ private final class MockWallpaperApplier: WallpaperApplying, Sendable {
         hasBackup: Bool? = nil,
         setsBackupOnApply: Bool? = nil,
         nextApplyMode: WallpaperApplyMode? = nil,
-        restoreError: MockTestError?? = nil
+        restoreError: MockTestError?? = nil,
+        onRestore: (@Sendable () async -> Void)?? = nil,
+        catchUpReturnUUIDs: Set<String>? = nil
     ) {
         state.withLock { state in
             if let hasBackup {
@@ -202,6 +207,12 @@ private final class MockWallpaperApplier: WallpaperApplying, Sendable {
             }
             if let restoreError {
                 state.restoreError = restoreError
+            }
+            if let onRestore {
+                state.onRestore = onRestore
+            }
+            if let catchUpReturnUUIDs {
+                state.catchUpReturnUUIDs = catchUpReturnUUIDs
             }
         }
     }
@@ -227,8 +238,8 @@ private final class MockWallpaperApplier: WallpaperApplying, Sendable {
     ) -> Set<String> {
         state.withLock { state in
             state.catchUpCalls.append(ApplyCall(displayAssignments: assignments, force: force))
+            return state.catchUpReturnUUIDs
         }
-        return []
     }
 
     @MainActor
@@ -241,8 +252,14 @@ private final class MockWallpaperApplier: WallpaperApplying, Sendable {
     }
 
     func restoreBackup() async throws {
-        let error: MockTestError? = state.withLock { state in
+        let onRestore = state.withLock { state -> (@Sendable () async -> Void)? in
             state.restoreCalls += 1
+            return state.onRestore
+        }
+        if let onRestore {
+            await onRestore()
+        }
+        let error: MockTestError? = state.withLock { state in
             if let restoreError = state.restoreError {
                 return restoreError
             }
@@ -273,14 +290,6 @@ private final class MockLoginItemManager: LoginItemManaging {
     var setEnabledCalls: [Bool] = []
     var openSettingsCalls: Int = 0
 
-    var isEnabled: Bool {
-        status == .enabled
-    }
-
-    var requiresApproval: Bool {
-        status == .requiresApproval
-    }
-
     func setEnabled(_ enabled: Bool) throws {
         setEnabledCalls.append(enabled)
         if let errorToThrow {
@@ -291,28 +300,6 @@ private final class MockLoginItemManager: LoginItemManaging {
 
     func openSystemSettings() {
         openSettingsCalls += 1
-    }
-}
-
-@MainActor
-private final class MonitorTestState {
-    var locked: Bool
-    var remainingLockedChecks: Int = 0
-    var lockCheckCount: Int = 0
-    var displayChangesCount: Int = 0
-    var spaceChangesCount: Int = 0
-
-    init(locked: Bool = false) {
-        self.locked = locked
-    }
-
-    func checkIsLocked() -> Bool {
-        lockCheckCount += 1
-        if remainingLockedChecks > 0 {
-            remainingLockedChecks -= 1
-            return true
-        }
-        return locked
     }
 }
 
@@ -399,58 +386,13 @@ final class WallpaperCoordinatorTests: XCTestCase {
         )
     }
 
-    private func makeDisplay(
-        id: CGDirectDisplayID = 1,
-        uuid: String,
-        name: String = "Display",
-        width: Int = 3456,
-        height: Int = 2234,
-        scale: CGFloat = 2.0,
-        menuBarHeightPx: Int = 74,
-        isBuiltIn: Bool = false
-    ) -> DisplayProfile {
-        DisplayProfile(
-            displayID: id,
-            uuid: uuid,
-            localizedName: name,
-            pixelWidth: width,
-            pixelHeight: height,
-            backingScaleFactor: scale,
-            menuBarHeightPx: menuBarHeightPx,
-            isBuiltIn: isBuiltIn
-        )
-    }
-
-    private func writeTinyPNG(to url: URL, width: Int = 16, height: Int = 16) throws {
-        let space = CGColorSpace(name: CGColorSpace.sRGB)!
-        let ctx = try XCTUnwrap(
-            CGContext(
-                data: nil,
-                width: width,
-                height: height,
-                bitsPerComponent: 8,
-                bytesPerRow: width * 4,
-                space: space,
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-            )
-        )
-        ctx.setFillColor(red: 0.2, green: 0.4, blue: 0.8, alpha: 1.0)
-        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
-        let image = try XCTUnwrap(ctx.makeImage())
-        let destination = try XCTUnwrap(
-            CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil)
-        )
-        CGImageDestinationAddImage(destination, image, nil)
-        XCTAssertTrue(CGImageDestinationFinalize(destination))
-    }
-
     @MainActor
     private func seedStoredSource(
         in harness: CoordinatorHarness,
         fileName: String = "wallpaper.png"
     ) async throws -> SourceWallpaper {
         let imageURL = harness.tempDir.appendingPathComponent(fileName)
-        try writeTinyPNG(to: imageURL)
+        try TestHelpers.writePNG(to: imageURL)
         let saved = try harness.store.saveSource(from: imageURL)
         await loadSavedSourceWithoutRunningInitialReconcile(into: harness.coordinator)
         return saved
@@ -463,55 +405,44 @@ final class WallpaperCoordinatorTests: XCTestCase {
         await Task(priority: .low) { @MainActor in }.value
     }
 
-    @MainActor
-    private func waitUntil(
-        timeout: Duration = .seconds(2),
-        pollInterval: Duration = .milliseconds(10),
-        condition: @MainActor () -> Bool
-    ) async -> Bool {
-        let clock = ContinuousClock()
-        let deadline = clock.now + timeout
-        while !condition() {
-            if clock.now >= deadline {
-                return false
-            }
-            try? await Task.sleep(for: pollInterval)
-        }
-        return true
-    }
-
     // MARK: - Preferences & Simple Actions
 
     @MainActor
     func testHideMenuBarIconDefaultsToFalsePersistsAndTurnsBackOffAfterReopen() throws {
-        let suiteName = "dev.tsndr.maskerade.tests.\(UUID().uuidString)"
-        let userDefaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
-        let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("MaskeradeCoordinatorTests-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-        defer {
-            userDefaults.removePersistentDomain(forName: suiteName)
-            try? FileManager.default.removeItem(at: tempDir)
-        }
+        let harness = try makeHarness()
+        defer { harness.cleanup() }
 
-        let store = SourceStore(baseDirectory: tempDir)
-        let coordinator = WallpaperCoordinator(sourceStore: store, userDefaults: userDefaults)
-        XCTAssertFalse(coordinator.hideMenuBarIcon)
-        XCTAssertTrue(coordinator.isMenuBarIconVisible)
+        XCTAssertFalse(harness.coordinator.hideMenuBarIcon)
+        XCTAssertTrue(harness.coordinator.isMenuBarIconVisible)
 
-        coordinator.hideMenuBarIcon = true
-        XCTAssertTrue(coordinator.hideMenuBarIcon)
-        XCTAssertFalse(coordinator.isMenuBarIconVisible)
-        XCTAssertEqual(userDefaults.object(forKey: WallpaperCoordinator.hideMenuBarIconKey) as? Bool, true)
+        harness.coordinator.hideMenuBarIcon = true
+        XCTAssertTrue(harness.coordinator.hideMenuBarIcon)
+        XCTAssertFalse(harness.coordinator.isMenuBarIconVisible)
+        XCTAssertEqual(
+            harness.userDefaults.object(forKey: WallpaperCoordinator.hideMenuBarIconKey) as? Bool,
+            true
+        )
 
-        let reloaded = WallpaperCoordinator(sourceStore: store, userDefaults: userDefaults)
+        let reloaded = WallpaperCoordinator(
+            sourceStore: harness.store,
+            renderer: harness.renderer,
+            applier: harness.applier,
+            displayInspector: harness.inspector,
+            loginItemManager: harness.loginItemManager,
+            userDefaults: harness.userDefaults
+        )
+        defer { reloaded.stop() }
+
         XCTAssertTrue(reloaded.hideMenuBarIcon)
         XCTAssertFalse(reloaded.isMenuBarIconVisible)
 
         reloaded.handleAppReopen()
         XCTAssertFalse(reloaded.hideMenuBarIcon)
         XCTAssertTrue(reloaded.isMenuBarIconVisible)
-        XCTAssertEqual(userDefaults.object(forKey: WallpaperCoordinator.hideMenuBarIconKey) as? Bool, false)
+        XCTAssertEqual(
+            harness.userDefaults.object(forKey: WallpaperCoordinator.hideMenuBarIconKey) as? Bool,
+            false
+        )
     }
 
     @MainActor
@@ -528,11 +459,62 @@ final class WallpaperCoordinatorTests: XCTestCase {
         XCTAssertNil(harness.coordinator.statusMessage)
     }
 
+    @MainActor
+    func testToggleDisplayScopeHandlesSingleDisplayMultiDisplayAndExistingOverride() async throws {
+        let displayA = TestHelpers.makeDisplay(id: 1, uuid: "DISP-A", name: "Built-in", isBuiltIn: true)
+        let displayB = TestHelpers.makeDisplay(id: 2, uuid: "DISP-B", name: "Studio Display")
+
+        let harness = try makeHarness(displays: [displayA])
+        defer { harness.cleanup() }
+
+        // Single display without an override is a no-op.
+        harness.coordinator.refreshPopoverState()
+        XCTAssertEqual(harness.coordinator.selectedScope, .allDisplays)
+        harness.coordinator.toggleDisplayScope(displayA.uuid)
+        XCTAssertEqual(harness.coordinator.selectedScope, .allDisplays)
+
+        // Multi-display toggles between .allDisplays and .display(uuid).
+        harness.inspector.displays = [displayA, displayB]
+        harness.coordinator.refreshPopoverState()
+
+        harness.coordinator.toggleDisplayScope(displayB.uuid)
+        XCTAssertEqual(harness.coordinator.selectedScope, .display(uuid: displayB.uuid))
+
+        harness.coordinator.toggleDisplayScope(displayA.uuid)
+        XCTAssertEqual(harness.coordinator.selectedScope, .display(uuid: displayA.uuid))
+
+        harness.coordinator.toggleDisplayScope(displayA.uuid)
+        XCTAssertEqual(harness.coordinator.selectedScope, .allDisplays)
+
+        // Single display with an existing override can still toggle its scope.
+        let imgURL = harness.tempDir.appendingPathComponent("override.png")
+        try TestHelpers.writePNG(to: imgURL, r: 0.7, g: 0.2, b: 0.3)
+        harness.coordinator.importWallpapers(
+            from: [imgURL],
+            append: false,
+            for: .display(uuid: displayA.uuid)
+        )
+        await TestHelpers.assertEventually("Override import should complete") {
+            !harness.coordinator.isSyncing && harness.coordinator.hasOverride(for: displayA.uuid)
+        }
+
+        harness.inspector.displays = [displayA]
+        harness.coordinator.refreshPopoverState()
+        XCTAssertEqual(harness.coordinator.displays.count, 1)
+        XCTAssertEqual(harness.coordinator.selectedScope, .allDisplays)
+
+        harness.coordinator.toggleDisplayScope(displayA.uuid)
+        XCTAssertEqual(harness.coordinator.selectedScope, .display(uuid: displayA.uuid))
+
+        harness.coordinator.toggleDisplayScope(displayA.uuid)
+        XCTAssertEqual(harness.coordinator.selectedScope, .allDisplays)
+    }
+
     // MARK: - Reconciliation & Rendering Flows
 
     @MainActor
     func testReconcileFirstRenderAcrossMultipleDisplaysAppliesAndPrunesStaleFiles() async throws {
-        let builtIn = makeDisplay(
+        let builtIn = TestHelpers.makeDisplay(
             id: 1,
             uuid: "DISP-BUILTIN",
             name: "Built-in Retina",
@@ -542,7 +524,7 @@ final class WallpaperCoordinatorTests: XCTestCase {
             menuBarHeightPx: 74,
             isBuiltIn: true
         )
-        let external = makeDisplay(
+        let external = TestHelpers.makeDisplay(
             id: 2,
             uuid: "DISP-EXTERNAL",
             name: "Studio Display",
@@ -601,10 +583,9 @@ final class WallpaperCoordinatorTests: XCTestCase {
         XCTAssertNil(harness.coordinator.statusMessage)
         XCTAssertTrue(harness.coordinator.hasBackup)
 
-        let didPrune = await waitUntil {
+        await TestHelpers.assertEventually("Stale hash render should be pruned") {
             !FileManager.default.fileExists(atPath: staleOldHashURL.path)
         }
-        XCTAssertTrue(didPrune)
         XCTAssertTrue(FileManager.default.fileExists(atPath: disconnectedDisplayURL.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: expectedBuiltInURL.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: expectedExternalURL.path))
@@ -612,7 +593,7 @@ final class WallpaperCoordinatorTests: XCTestCase {
 
     @MainActor
     func testClamshellDisconnectAndReconnectPreservesCachedRenderAndUpscaledFlag() async throws {
-        let builtIn = makeDisplay(
+        let builtIn = TestHelpers.makeDisplay(
             id: 1,
             uuid: "DISP-BUILTIN",
             name: "Built-in Retina",
@@ -622,7 +603,7 @@ final class WallpaperCoordinatorTests: XCTestCase {
             menuBarHeightPx: 74,
             isBuiltIn: true
         )
-        let external = makeDisplay(
+        let external = TestHelpers.makeDisplay(
             id: 2,
             uuid: "DISP-EXTERNAL",
             name: "Studio Display",
@@ -676,7 +657,7 @@ final class WallpaperCoordinatorTests: XCTestCase {
 
     @MainActor
     func testReconcileDeduplicatesRenderForDualIdenticalMonitors() async throws {
-        let left = makeDisplay(
+        let left = TestHelpers.makeDisplay(
             id: 10,
             uuid: "MON-LEFT",
             name: "Studio Display 1",
@@ -685,7 +666,7 @@ final class WallpaperCoordinatorTests: XCTestCase {
             scale: 2.0,
             menuBarHeightPx: 50
         )
-        let right = makeDisplay(
+        let right = TestHelpers.makeDisplay(
             id: 11,
             uuid: "MON-RIGHT",
             name: "Studio Display 2",
@@ -732,8 +713,8 @@ final class WallpaperCoordinatorTests: XCTestCase {
 
     @MainActor
     func testReconcileCacheHitSkipsRenderingAndPreservesUpscaledFlagAcrossFreshCoordinator() async throws {
-        let primary = makeDisplay(id: 1, uuid: "DISP-A", width: 5120, height: 2880, scale: 2.0, menuBarHeightPx: 50)
-        let secondary = makeDisplay(id: 2, uuid: "DISP-B", width: 2560, height: 1440, scale: 2.0, menuBarHeightPx: 48)
+        let primary = TestHelpers.makeDisplay(id: 1, uuid: "DISP-A", width: 5120, height: 2880, scale: 2.0, menuBarHeightPx: 50)
+        let secondary = TestHelpers.makeDisplay(id: 2, uuid: "DISP-B", width: 2560, height: 1440, scale: 2.0, menuBarHeightPx: 48)
 
         let harness = try makeHarness(displays: [primary, secondary])
         defer { harness.cleanup() }
@@ -777,8 +758,8 @@ final class WallpaperCoordinatorTests: XCTestCase {
 
     @MainActor
     func testReconcilePartialRenderFailureAppliesSucceededDisplayAndMarksFailedDisplay() async throws {
-        let goodDisplay = makeDisplay(id: 1, uuid: "DISP-OK", width: 3456, height: 2234, scale: 2.0, menuBarHeightPx: 74)
-        let badDisplay = makeDisplay(id: 2, uuid: "DISP-BAD", width: 5120, height: 2880, scale: 2.0, menuBarHeightPx: 50)
+        let goodDisplay = TestHelpers.makeDisplay(id: 1, uuid: "DISP-OK", width: 3456, height: 2234, scale: 2.0, menuBarHeightPx: 74)
+        let badDisplay = TestHelpers.makeDisplay(id: 2, uuid: "DISP-BAD", width: 5120, height: 2880, scale: 2.0, menuBarHeightPx: 50)
 
         let harness = try makeHarness(displays: [goodDisplay, badDisplay])
         defer { harness.cleanup() }
@@ -805,10 +786,41 @@ final class WallpaperCoordinatorTests: XCTestCase {
     }
 
     @MainActor
+    func testReconcileAllRendersFailingResetsFallbackMode() async throws {
+        let primary = TestHelpers.makeDisplay(id: 1, uuid: "DISP-A", width: 3456, height: 2234, scale: 2.0, menuBarHeightPx: 74)
+        let secondary = TestHelpers.makeDisplay(id: 2, uuid: "DISP-B", width: 5120, height: 2880, scale: 2.0, menuBarHeightPx: 50)
+
+        let harness = try makeHarness(displays: [primary, secondary])
+        defer { harness.cleanup() }
+
+        harness.applier.configure(
+            nextApplyMode: .workspaceFallback(reason: "Index.plist locked", failedDisplayUUIDs: [])
+        )
+        _ = try await seedStoredSource(in: harness)
+
+        await harness.coordinator.reconcile(force: false)
+        XCTAssertTrue(harness.coordinator.isFallbackMode)
+        XCTAssertEqual(harness.applier.applyCalls.count, 1)
+
+        harness.renderer.configure(errorsByUUID: [
+            primary.uuid: MockTestError("Primary render failed"),
+            secondary.uuid: MockTestError("Secondary render failed"),
+        ])
+
+        await harness.coordinator.reconcile(force: true)
+
+        XCTAssertFalse(harness.coordinator.isFallbackMode)
+        XCTAssertEqual(harness.applier.applyCalls.count, 1)
+        XCTAssertEqual(harness.coordinator.displayStates[primary.uuid], .failed("Primary render failed"))
+        XCTAssertEqual(harness.coordinator.displayStates[secondary.uuid], .failed("Secondary render failed"))
+        XCTAssertNotNil(harness.coordinator.statusMessage)
+    }
+
+    @MainActor
     func testReconcileWorkspaceFallbackMarksFailedDisplaysAndPreservesRenderErrors() async throws {
-        let appliedDisplay = makeDisplay(id: 1, uuid: "DISP-APPLIED", width: 3456, height: 2234, scale: 2.0, menuBarHeightPx: 74)
-        let fallbackFailedDisplay = makeDisplay(id: 2, uuid: "DISP-FALLBACK-FAIL", width: 5120, height: 2880, scale: 2.0, menuBarHeightPx: 50)
-        let renderFailedDisplay = makeDisplay(id: 3, uuid: "DISP-RENDER-FAIL", width: 2560, height: 1440, scale: 2.0, menuBarHeightPx: 48)
+        let appliedDisplay = TestHelpers.makeDisplay(id: 1, uuid: "DISP-APPLIED", width: 3456, height: 2234, scale: 2.0, menuBarHeightPx: 74)
+        let fallbackFailedDisplay = TestHelpers.makeDisplay(id: 2, uuid: "DISP-FALLBACK-FAIL", width: 5120, height: 2880, scale: 2.0, menuBarHeightPx: 50)
+        let renderFailedDisplay = TestHelpers.makeDisplay(id: 3, uuid: "DISP-RENDER-FAIL", width: 2560, height: 1440, scale: 2.0, menuBarHeightPx: 48)
 
         let harness = try makeHarness(displays: [appliedDisplay, fallbackFailedDisplay, renderFailedDisplay])
         defer { harness.cleanup() }
@@ -866,8 +878,8 @@ final class WallpaperCoordinatorTests: XCTestCase {
 
     @MainActor
     func testReconcileApplyFailureMarksAllDisplaysFailedAndDoesNotEnterFallbackMode() async throws {
-        let primary = makeDisplay(id: 1, uuid: "DISP-A", width: 3456, height: 2234, scale: 2.0, menuBarHeightPx: 74)
-        let secondary = makeDisplay(id: 2, uuid: "DISP-B", width: 5120, height: 2880, scale: 2.0, menuBarHeightPx: 50)
+        let primary = TestHelpers.makeDisplay(id: 1, uuid: "DISP-A", width: 3456, height: 2234, scale: 2.0, menuBarHeightPx: 74)
+        let secondary = TestHelpers.makeDisplay(id: 2, uuid: "DISP-B", width: 5120, height: 2880, scale: 2.0, menuBarHeightPx: 50)
 
         let harness = try makeHarness(displays: [primary, secondary])
         defer { harness.cleanup() }
@@ -890,7 +902,7 @@ final class WallpaperCoordinatorTests: XCTestCase {
 
     @MainActor
     func testFullScreenZeroMenuBarProtectionPreservesCachedHeightAndHonorsAutoHide() async throws {
-        let desktopDisplay = makeDisplay(
+        let desktopDisplay = TestHelpers.makeDisplay(
             id: 1,
             uuid: "DISP-EXT",
             width: 5120,
@@ -912,7 +924,7 @@ final class WallpaperCoordinatorTests: XCTestCase {
 
         // Transient 0 px report preserves cached 50 px bar, and unseen 0 px displays are skipped.
         let fullScreenReport = desktopDisplay.withMenuBarHeightPx(0)
-        let unseenFullScreen = makeDisplay(
+        let unseenFullScreen = TestHelpers.makeDisplay(
             id: 2,
             uuid: "DISP-UNSEEN",
             width: 2560,
@@ -945,25 +957,122 @@ final class WallpaperCoordinatorTests: XCTestCase {
     }
 
     @MainActor
+    func testSyncEngineCatchUpActiveSpaceReturnsNeedsReconcileWhenRenderedCacheMissing() async throws {
+        let display = TestHelpers.makeDisplay(id: 1, uuid: "DISP-MAIN", menuBarHeightPx: 74)
+        let harness = try makeHarness(displays: [display])
+        defer { harness.cleanup() }
+
+        let imgURL = harness.tempDir.appendingPathComponent("catchup.png")
+        try TestHelpers.writePNG(to: imgURL)
+        let saved = try harness.store.saveSource(from: imgURL)
+        let library = harness.store.loadLibrary()
+
+        let engine = WallpaperSyncEngine(
+            sourceStore: harness.store,
+            renderer: harness.renderer,
+            applier: harness.applier,
+            userDefaults: harness.userDefaults
+        )
+        defer { engine.stop() }
+
+        // Missing rendered cache file requests a reconcile.
+        let missingResult = await engine.catchUpActiveSpace(
+            library: library,
+            reconcilableDisplays: [display],
+            isFallbackMode: false
+        )
+        XCTAssertEqual(missingResult, .needsReconcile)
+        XCTAssertTrue(harness.applier.catchUpCalls.isEmpty)
+
+        // Once the rendered cache file exists, catchUpActiveSpace applies it and reports up-to-date.
+        let renderedURL = harness.store.renderedURL(
+            for: saved,
+            display: display,
+            cornerRadiusPoints: harness.renderer.cornerRadiusPoints
+        )
+        try FileManager.default.createDirectory(
+            at: renderedURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try Data("cached".utf8).write(to: renderedURL)
+
+        let presentResult = await engine.catchUpActiveSpace(
+            library: library,
+            reconcilableDisplays: [display],
+            isFallbackMode: false
+        )
+        XCTAssertEqual(presentResult, .upToDate)
+        XCTAssertEqual(harness.applier.catchUpCalls.count, 1)
+        XCTAssertEqual(harness.applier.catchUpCalls[0].assignments, [display.uuid: renderedURL])
+    }
+
+    @MainActor
+    func testActiveSpaceChangeTriggersReconcileWhenRenderedCacheMissingAfterExitingFullScreen() async throws {
+        try XCTSkipIf(
+            DisplayMonitor.isCurrentSessionScreenLocked(),
+            "Requires unlocked session for DisplayMonitor notification delivery"
+        )
+
+        let desktopDisplay = TestHelpers.makeDisplay(id: 1, uuid: "DISP-FS", menuBarHeightPx: 74)
+        let fullScreenDisplay = desktopDisplay.withMenuBarHeightPx(0)
+        let harness = try makeHarness(displays: [fullScreenDisplay], isMenuBarAutoHiddenOnDesktop: false)
+        defer { harness.cleanup() }
+
+        let imgURL = harness.tempDir.appendingPathComponent("fs-exit.png")
+        try TestHelpers.writePNG(to: imgURL)
+        let source = try harness.store.saveSource(from: imgURL)
+
+        harness.coordinator.start()
+        await TestHelpers.assertEventually("Initial reconcile should skip unseen full-screen display") {
+            harness.coordinator.displayStates[desktopDisplay.uuid] == .idle
+                && !harness.coordinator.isSyncing
+        }
+        XCTAssertTrue(harness.renderer.renderCalls.isEmpty)
+        XCTAssertTrue(harness.applier.applyCalls.isEmpty)
+
+        // Exit full-screen without a screen-parameter change; active space switch should trigger reconcile.
+        harness.inspector.displays = [desktopDisplay]
+        NSWorkspace.shared.notificationCenter.post(
+            name: NSWorkspace.activeSpaceDidChangeNotification,
+            object: nil
+        )
+
+        let expectedURL = harness.store.renderedURL(
+            for: source,
+            display: desktopDisplay,
+            cornerRadiusPoints: harness.renderer.cornerRadiusPoints
+        )
+        await TestHelpers.assertEventually(
+            "Exiting full-screen active space change should render and apply missing cache file",
+            timeout: .seconds(3)
+        ) {
+            harness.applier.applyCalls.count == 1
+                && harness.coordinator.displayStates[desktopDisplay.uuid] == .applied(wasUpscaled: false)
+        }
+        XCTAssertEqual(harness.renderer.renderCalls.count, 1)
+        XCTAssertEqual(harness.renderer.renderCalls[0].display.menuBarHeightPx, 74)
+        XCTAssertEqual(harness.applier.applyCalls[0].assignments, [desktopDisplay.uuid: expectedURL])
+    }
+
+    @MainActor
     func testSelectSourceValidImageSavesAndReconcilesAndInvalidImagePreservesPreviousSource() async throws {
-        let display = makeDisplay(id: 1, uuid: "DISP-MAIN")
+        let display = TestHelpers.makeDisplay(id: 1, uuid: "DISP-MAIN")
         let harness = try makeHarness(displays: [display])
         defer { harness.cleanup() }
 
         let validURL = harness.tempDir.appendingPathComponent("valid.png")
-        try writeTinyPNG(to: validURL)
+        try TestHelpers.writePNG(to: validURL)
 
         let corruptURL = harness.tempDir.appendingPathComponent("corrupt.png")
         try Data("not-a-valid-png-image".utf8).write(to: corruptURL)
 
         harness.coordinator.selectSource(url: validURL)
 
-        let didApplyValid = await waitUntil {
+        await TestHelpers.assertEventually("Valid source should save and reconcile") {
             harness.coordinator.sourceWallpaper?.originalFileName == "valid.png"
                 && !harness.coordinator.isSyncing
                 && harness.coordinator.displayStates[display.uuid] == .applied(wasUpscaled: false)
         }
-        XCTAssertTrue(didApplyValid)
         XCTAssertEqual(harness.applier.applyCalls.count, 1)
         XCTAssertNil(harness.coordinator.statusMessage)
 
@@ -971,10 +1080,9 @@ final class WallpaperCoordinatorTests: XCTestCase {
 
         harness.coordinator.selectSource(url: corruptURL)
 
-        let didFailCorrupt = await waitUntil {
+        await TestHelpers.assertEventually("Corrupt image should surface an error") {
             !harness.coordinator.isSyncing && harness.coordinator.statusMessage != nil
         }
-        XCTAssertTrue(didFailCorrupt)
         XCTAssertFalse(harness.coordinator.isSyncing)
         XCTAssertEqual(harness.coordinator.sourceWallpaper, previousSource)
         XCTAssertEqual(harness.store.loadCurrentSource(), previousSource)
@@ -983,8 +1091,60 @@ final class WallpaperCoordinatorTests: XCTestCase {
     }
 
     @MainActor
+    func testImportWallpapersAppendFlowAndPartialSkipBanner() async throws {
+        let display = TestHelpers.makeDisplay(id: 1, uuid: "DISP-MAIN")
+        let harness = try makeHarness(displays: [display])
+        defer { harness.cleanup() }
+
+        let img1 = harness.tempDir.appendingPathComponent("first.png")
+        let img2 = harness.tempDir.appendingPathComponent("second.png")
+        let img3 = harness.tempDir.appendingPathComponent("third.png")
+        let bad1 = harness.tempDir.appendingPathComponent("corrupt1.png")
+        let bad2 = harness.tempDir.appendingPathComponent("corrupt2.png")
+        try TestHelpers.writePNG(to: img1, r: 0.1, g: 0.2, b: 0.9)
+        try TestHelpers.writePNG(to: img2, r: 0.9, g: 0.2, b: 0.1)
+        try TestHelpers.writePNG(to: img3, r: 0.1, g: 0.8, b: 0.2)
+        try Data("invalid-image-1".utf8).write(to: bad1)
+        try Data("invalid-image-2".utf8).write(to: bad2)
+
+        harness.coordinator.importWallpapers(from: [img1], append: false, for: .allDisplays)
+        await TestHelpers.assertEventually("Initial import should complete") {
+            !harness.coordinator.isSyncing && harness.applier.applyCalls.count == 1
+        }
+        XCTAssertEqual(harness.coordinator.library.defaultPlaylist.assetIDs.count, 1)
+        XCTAssertNil(harness.coordinator.statusMessage)
+        let firstAssetID = try XCTUnwrap(harness.coordinator.library.defaultPlaylist.assetIDs.first)
+
+        harness.coordinator.importWallpapers(
+            from: [img2, bad1, img3, bad2],
+            append: true,
+            for: .allDisplays
+        )
+        await TestHelpers.assertEventually("Append import with partial skips should complete") {
+            !harness.coordinator.isSyncing && harness.applier.applyCalls.count == 2
+        }
+
+        XCTAssertEqual(harness.coordinator.library.defaultPlaylist.assetIDs.count, 3)
+        XCTAssertEqual(harness.coordinator.library.defaultPlaylist.assetIDs.first, firstAssetID)
+        XCTAssertTrue(harness.coordinator.statusMessage?.hasPrefix("Skipped 2 item(s): ") == true)
+        guard case let .shuffle(urls, _) = harness.applier.applyCalls[1].displayAssignments[display.uuid] else {
+            XCTFail("Expected appended playlist to apply as shuffle assignment")
+            return
+        }
+        XCTAssertEqual(urls.count, 3)
+
+        // Appending an already-present image deduplicates and clears the prior skip warning.
+        harness.coordinator.importWallpapers(from: [img1], append: true, for: .allDisplays)
+        await TestHelpers.assertEventually("Duplicate append import should complete") {
+            !harness.coordinator.isSyncing && harness.applier.applyCalls.count == 3
+        }
+        XCTAssertEqual(harness.coordinator.library.defaultPlaylist.assetIDs.count, 3)
+        XCTAssertNil(harness.coordinator.statusMessage)
+    }
+
+    @MainActor
     func testRestoreOriginalWallpapersAndClearWallpaperResetState() async throws {
-        let display = makeDisplay(id: 1, uuid: "DISP-MAIN")
+        let display = TestHelpers.makeDisplay(id: 1, uuid: "DISP-MAIN")
         let harness = try makeHarness(displays: [display])
         defer { harness.cleanup() }
 
@@ -1050,8 +1210,74 @@ final class WallpaperCoordinatorTests: XCTestCase {
     }
 
     @MainActor
+    func testRestoreOriginalWallpapersFinishesClearSourceWhenDisplayChangeArrivesMidRestore() async throws {
+        let displayA = TestHelpers.makeDisplay(id: 1, uuid: "DISP-A")
+        let displayB = TestHelpers.makeDisplay(id: 2, uuid: "DISP-B", width: 5120, height: 2880, menuBarHeightPx: 50)
+        let harness = try makeHarness(displays: [displayA])
+        defer { harness.cleanup() }
+
+        harness.applier.configure(setsBackupOnApply: true)
+        let source = try await seedStoredSource(in: harness)
+        await harness.coordinator.reconcile(force: false)
+
+        let renderedURL = harness.store.renderedURL(
+            for: source,
+            display: displayA,
+            cornerRadiusPoints: harness.renderer.cornerRadiusPoints
+        )
+        XCTAssertTrue(FileManager.default.fileExists(atPath: renderedURL.path))
+        XCTAssertNotNil(harness.store.loadCurrentSource())
+
+        let restoreStarted = AsyncGate()
+        let allowRestoreFinish = AsyncGate()
+        defer { allowRestoreFinish.open() }
+
+        harness.applier.configure(onRestore: .some {
+            restoreStarted.open()
+            await allowRestoreFinish.wait()
+        })
+
+        let coordinator = harness.coordinator
+        let restoreTask = Task { @MainActor in
+            await coordinator.restoreOriginalWallpapers()
+        }
+
+        await restoreStarted.wait()
+
+        // Simulate display topology change and reconcile triggers arriving mid-restore.
+        harness.inspector.displays = [displayA, displayB]
+        await coordinator.reconcile(force: false)
+        coordinator.refreshNow()
+
+        XCTAssertTrue(coordinator.isSyncing)
+        XCTAssertEqual(harness.applier.applyCalls.count, 1)
+
+        allowRestoreFinish.open()
+        await restoreTask.value
+
+        XCTAssertEqual(harness.applier.restoreCalls, 1)
+        XCTAssertEqual(harness.applier.applyCalls.count, 1)
+        XCTAssertFalse(coordinator.isSyncing)
+        XCTAssertFalse(coordinator.hasBackup)
+        XCTAssertNil(coordinator.statusMessage)
+        XCTAssertNil(harness.store.loadCurrentSource())
+        XCTAssertTrue(harness.store.loadLibrary().isEmpty)
+
+        let remainingSource = (try? FileManager.default.contentsOfDirectory(
+            at: harness.store.sourceDirectory,
+            includingPropertiesForKeys: nil
+        )) ?? []
+        let remainingRendered = (try? FileManager.default.contentsOfDirectory(
+            at: harness.store.renderedDirectory,
+            includingPropertiesForKeys: nil
+        )) ?? []
+        XCTAssertTrue(remainingSource.isEmpty)
+        XCTAssertTrue(remainingRendered.isEmpty)
+    }
+
+    @MainActor
     func testResetWallpapersRestoresAndUpdatesCanReset() async throws {
-        let display = makeDisplay(id: 1, uuid: "DISP-MAIN")
+        let display = TestHelpers.makeDisplay(id: 1, uuid: "DISP-MAIN")
         let harness = try makeHarness(displays: [display])
         defer { harness.cleanup() }
 
@@ -1065,12 +1291,11 @@ final class WallpaperCoordinatorTests: XCTestCase {
         harness.coordinator.resetWallpapers()
         harness.coordinator.resetWallpapers()
 
-        let didReset = await waitUntil {
+        await TestHelpers.assertEventually("Reset should restore once and clear canReset") {
             !harness.coordinator.isSyncing
                 && !harness.coordinator.canReset
                 && harness.applier.restoreCalls == 1
         }
-        XCTAssertTrue(didReset)
         XCTAssertNil(harness.coordinator.sourceWallpaper)
         XCTAssertFalse(harness.coordinator.hasBackup)
         XCTAssertEqual(harness.coordinator.displayStates[display.uuid], .idle)
@@ -1115,29 +1340,8 @@ final class WallpaperCoordinatorTests: XCTestCase {
     }
 
     @MainActor
-    func testLoginItemManagerRejectsDiskImageAndTranslocatedBundles() {
-        let dmgManager = LoginItemManager(bundleURL: URL(fileURLWithPath: "/Volumes/Maskerade/Maskerade.app"))
-        XCTAssertThrowsError(try dmgManager.setEnabled(true)) { error in
-            XCTAssertEqual(
-                error.localizedDescription,
-                LoginItemError.appNotInApplications.errorDescription
-            )
-        }
-
-        let translocatedManager = LoginItemManager(
-            bundleURL: URL(fileURLWithPath: "/private/var/folders/ab/cd/AppTranslocation/1234/d/Maskerade.app")
-        )
-        XCTAssertThrowsError(try translocatedManager.setEnabled(true)) { error in
-            XCTAssertEqual(
-                error.localizedDescription,
-                LoginItemError.appNotInApplications.errorDescription
-            )
-        }
-    }
-
-    @MainActor
     func testReconcileCancellationRestoresStateAndClearsSyncing() async throws {
-        let display = makeDisplay(id: 1, uuid: "DISP-CANCEL")
+        let display = TestHelpers.makeDisplay(id: 1, uuid: "DISP-CANCEL")
         let harness = try makeHarness(displays: [display])
         defer { harness.cleanup() }
 
@@ -1161,12 +1365,11 @@ final class WallpaperCoordinatorTests: XCTestCase {
             await coordinator.reconcile(force: false)
         }
 
-        let didEnterRendering = await waitUntil {
+        await TestHelpers.assertEventually("Reconcile should enter rendering state") {
             renderStarted.withLock { $0 }
                 && coordinator.isSyncing
                 && coordinator.displayStates[display.uuid] == .rendering
         }
-        XCTAssertTrue(didEnterRendering)
 
         syncTask.cancel()
         didSignalRelease = true
@@ -1185,239 +1388,79 @@ final class WallpaperCoordinatorTests: XCTestCase {
         XCTAssertEqual(harness.applier.applyCalls.count, 1)
     }
 
-    // MARK: - DisplayMonitor Flows
-
     @MainActor
-    func testDisplayMonitorDefersWakeReconcileWhileScreenIsLockedUntilUnlocked() async throws {
-        let defaultCenter = NotificationCenter()
-        let workspaceCenter = NotificationCenter()
-        let distributedCenter = NotificationCenter()
-        let state = MonitorTestState(locked: true)
-
-        let monitor = DisplayMonitor(
-            displayDebounce: .milliseconds(20),
-            spaceDebounce: .milliseconds(20),
-            defaultCenter: defaultCenter,
-            workspaceCenter: workspaceCenter,
-            distributedCenter: distributedCenter,
-            isScreenLocked: { state.checkIsLocked() },
-            onDisplaysChanged: { state.displayChangesCount += 1 },
-            onActiveSpaceChanged: { state.spaceChangesCount += 1 }
+    func testPreemptedReconcileDoesNotLeaveDisplaysStuckInRendering() async throws {
+        let display = TestHelpers.makeDisplay(id: 1, uuid: "DISP-PREEMPT", width: 3456, height: 2234, menuBarHeightPx: 74)
+        let unseenFullScreenGeometry = TestHelpers.makeDisplay(
+            id: 1,
+            uuid: "DISP-PREEMPT",
+            width: 2560,
+            height: 1440,
+            menuBarHeightPx: 0
         )
-        monitor.start()
-        defer { monitor.stop() }
 
-        workspaceCenter.post(name: NSWorkspace.didWakeNotification, object: nil)
-        workspaceCenter.post(name: NSWorkspace.screensDidWakeNotification, object: nil)
-        workspaceCenter.post(name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
+        let harness = try makeHarness(displays: [display], isMenuBarAutoHiddenOnDesktop: false)
+        defer { harness.cleanup() }
 
-        try await Task.sleep(for: .milliseconds(100))
-        XCTAssertEqual(state.displayChangesCount, 0)
-        XCTAssertEqual(state.spaceChangesCount, 0)
+        _ = try await seedStoredSource(in: harness)
 
-        state.locked = false
-        distributedCenter.post(name: DisplayMonitor.screenIsUnlockedNotification, object: nil)
+        let renderStarted = OSAllocatedUnfairLock(initialState: false)
+        let releaseRender = DispatchSemaphore(value: 0)
+        var didSignalRelease = false
+        defer {
+            if !didSignalRelease {
+                releaseRender.signal()
+            }
+        }
+        harness.renderer.configure(onRender: .some { _, _ in
+            renderStarted.withLock { $0 = true }
+            _ = releaseRender.wait(timeout: .now() + .seconds(5))
+        })
 
-        let didFireAfterUnlock = await waitUntil { state.displayChangesCount == 1 }
-        XCTAssertTrue(didFireAfterUnlock)
-        XCTAssertEqual(state.spaceChangesCount, 0)
-
-        distributedCenter.post(name: DisplayMonitor.screenIsUnlockedNotification, object: nil)
-        try await Task.sleep(for: .milliseconds(100))
-        XCTAssertEqual(state.displayChangesCount, 1)
-    }
-
-    @MainActor
-    func testDisplayMonitorCoalescesRapidScreenParameterChangesWhenUnlocked() async throws {
-        let defaultCenter = NotificationCenter()
-        let workspaceCenter = NotificationCenter()
-        let distributedCenter = NotificationCenter()
-        let state = MonitorTestState(locked: false)
-
-        let monitor = DisplayMonitor(
-            displayDebounce: .milliseconds(60),
-            spaceDebounce: .milliseconds(20),
-            defaultCenter: defaultCenter,
-            workspaceCenter: workspaceCenter,
-            distributedCenter: distributedCenter,
-            isScreenLocked: { state.checkIsLocked() },
-            onDisplaysChanged: { state.displayChangesCount += 1 },
-            onActiveSpaceChanged: { state.spaceChangesCount += 1 }
-        )
-        monitor.start()
-        defer { monitor.stop() }
-
-        for _ in 0..<5 {
-            defaultCenter.post(name: NSApplication.didChangeScreenParametersNotification, object: nil)
-            try await Task.sleep(for: .milliseconds(5))
+        let coordinator = harness.coordinator
+        let firstReconcile = Task { @MainActor in
+            await coordinator.reconcile(force: false)
         }
 
-        let didFire = await waitUntil { state.displayChangesCount == 1 }
-        XCTAssertTrue(didFire)
-
-        try await Task.sleep(for: .milliseconds(120))
-        XCTAssertEqual(state.displayChangesCount, 1)
-        XCTAssertEqual(state.spaceChangesCount, 0)
-    }
-
-    @MainActor
-    func testDisplayMonitorActiveSpaceChangedFiresWhenUnlockedAndDefersWhenLocked() async throws {
-        let defaultCenter = NotificationCenter()
-        let workspaceCenter = NotificationCenter()
-        let distributedCenter = NotificationCenter()
-        let state = MonitorTestState(locked: false)
-
-        let monitor = DisplayMonitor(
-            displayDebounce: .milliseconds(20),
-            spaceDebounce: .milliseconds(20),
-            defaultCenter: defaultCenter,
-            workspaceCenter: workspaceCenter,
-            distributedCenter: distributedCenter,
-            isScreenLocked: { state.checkIsLocked() },
-            onDisplaysChanged: { state.displayChangesCount += 1 },
-            onActiveSpaceChanged: { state.spaceChangesCount += 1 }
-        )
-        monitor.start()
-        defer { monitor.stop() }
-
-        workspaceCenter.post(name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
-        let didFireUnlocked = await waitUntil { state.spaceChangesCount == 1 }
-        XCTAssertTrue(didFireUnlocked)
-        XCTAssertEqual(state.displayChangesCount, 0)
-
-        state.locked = true
-        workspaceCenter.post(name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
-        try await Task.sleep(for: .milliseconds(100))
-        XCTAssertEqual(state.spaceChangesCount, 1)
-
-        state.locked = false
-        distributedCenter.post(name: DisplayMonitor.screenIsUnlockedNotification, object: nil)
-        let didFireAfterUnlock = await waitUntil { state.spaceChangesCount == 2 }
-        XCTAssertTrue(didFireAfterUnlock)
-        XCTAssertEqual(state.displayChangesCount, 0)
-    }
-
-    @MainActor
-    func testDisplayMonitorUnlockTimingRaceDeliversDeferredReconcileAfterGraceRetry() async throws {
-        let defaultCenter = NotificationCenter()
-        let workspaceCenter = NotificationCenter()
-        let distributedCenter = NotificationCenter()
-        let state = MonitorTestState(locked: true)
-
-        let monitor = DisplayMonitor(
-            displayDebounce: .milliseconds(20),
-            spaceDebounce: .milliseconds(20),
-            defaultCenter: defaultCenter,
-            workspaceCenter: workspaceCenter,
-            distributedCenter: distributedCenter,
-            isScreenLocked: { state.checkIsLocked() },
-            onDisplaysChanged: { state.displayChangesCount += 1 },
-            onActiveSpaceChanged: { state.spaceChangesCount += 1 }
-        )
-        monitor.start()
-        defer { monitor.stop() }
-
-        workspaceCenter.post(name: NSWorkspace.didWakeNotification, object: nil)
-        let didRecordLockedWake = await waitUntil { state.lockCheckCount >= 1 }
-        XCTAssertTrue(didRecordLockedWake)
-
-        // Simulate CGSession still reporting locked on the first check after screenIsUnlockedNotification.
-        state.locked = false
-        state.remainingLockedChecks = 1
-        distributedCenter.post(name: DisplayMonitor.screenIsUnlockedNotification, object: nil)
-
-        let didRecoverAfterGraceRetry = await waitUntil(timeout: .seconds(2)) {
-            state.displayChangesCount == 1
+        await TestHelpers.assertEventually("First reconcile should enter rendering state") {
+            renderStarted.withLock { $0 }
+                && coordinator.displayStates[display.uuid] == .rendering
         }
-        XCTAssertTrue(didRecoverAfterGraceRetry)
-        XCTAssertGreaterThanOrEqual(state.lockCheckCount, 3)
-        XCTAssertEqual(state.spaceChangesCount, 0)
-    }
 
-    @MainActor
-    func testDisplayMonitorSessionDidBecomeActiveTriggersDisplayReconcile() async throws {
-        let defaultCenter = NotificationCenter()
-        let workspaceCenter = NotificationCenter()
-        let distributedCenter = NotificationCenter()
-        let state = MonitorTestState(locked: false)
+        // Preempt while rendering with a full-screen unseen geometry so no displays are reconcilable.
+        harness.inspector.displays = [unseenFullScreenGeometry]
+        await coordinator.reconcile(force: false)
 
-        let monitor = DisplayMonitor(
-            displayDebounce: .milliseconds(20),
-            spaceDebounce: .milliseconds(20),
-            defaultCenter: defaultCenter,
-            workspaceCenter: workspaceCenter,
-            distributedCenter: distributedCenter,
-            isScreenLocked: { state.checkIsLocked() },
-            onDisplaysChanged: { state.displayChangesCount += 1 },
-            onActiveSpaceChanged: { state.spaceChangesCount += 1 }
-        )
-        monitor.start()
-        defer { monitor.stop() }
+        didSignalRelease = true
+        releaseRender.signal()
+        await firstReconcile.value
 
-        workspaceCenter.post(name: NSWorkspace.sessionDidBecomeActiveNotification, object: nil)
-        let didFire = await waitUntil { state.displayChangesCount == 1 }
-        XCTAssertTrue(didFire)
-        XCTAssertEqual(state.spaceChangesCount, 0)
-    }
+        XCTAssertFalse(coordinator.isSyncing)
+        XCTAssertEqual(coordinator.displayStates[display.uuid], .idle)
 
-    @MainActor
-    func testDisplayMonitorStopCancelsPendingTasksAndRemovesObservers() async throws {
-        let defaultCenter = NotificationCenter()
-        let workspaceCenter = NotificationCenter()
-        let distributedCenter = NotificationCenter()
-        let state = MonitorTestState(locked: false)
-
-        let monitor = DisplayMonitor(
-            displayDebounce: .milliseconds(80),
-            spaceDebounce: .milliseconds(80),
-            defaultCenter: defaultCenter,
-            workspaceCenter: workspaceCenter,
-            distributedCenter: distributedCenter,
-            isScreenLocked: { state.checkIsLocked() },
-            onDisplaysChanged: { state.displayChangesCount += 1 },
-            onActiveSpaceChanged: { state.spaceChangesCount += 1 }
-        )
-        monitor.start()
-
-        defaultCenter.post(name: NSApplication.didChangeScreenParametersNotification, object: nil)
-        workspaceCenter.post(name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
-        try await Task.sleep(for: .milliseconds(20))
-
-        monitor.stop()
-
-        try await Task.sleep(for: .milliseconds(150))
-        XCTAssertEqual(state.displayChangesCount, 0)
-        XCTAssertEqual(state.spaceChangesCount, 0)
-
-        defaultCenter.post(name: NSApplication.didChangeScreenParametersNotification, object: nil)
-        workspaceCenter.post(name: NSWorkspace.didWakeNotification, object: nil)
-        workspaceCenter.post(name: NSWorkspace.screensDidWakeNotification, object: nil)
-        workspaceCenter.post(name: NSWorkspace.sessionDidBecomeActiveNotification, object: nil)
-        workspaceCenter.post(name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
-        distributedCenter.post(name: DisplayMonitor.screenIsUnlockedNotification, object: nil)
-
-        try await Task.sleep(for: .milliseconds(150))
-        XCTAssertEqual(state.displayChangesCount, 0)
-        XCTAssertEqual(state.spaceChangesCount, 0)
+        // Subsequent reconcile with valid geometry applies normally.
+        harness.renderer.configure(onRender: .some(nil))
+        harness.inspector.displays = [display]
+        await coordinator.reconcile(force: true)
+        XCTAssertEqual(coordinator.displayStates[display.uuid], .applied(wasUpscaled: false))
     }
 
     @MainActor
     func testStartAvoidsDuplicateDisplayInspectionAndDefersPreviewUntilPopoverRefresh() async throws {
-        let display = makeDisplay(uuid: "UUID-START")
+        let display = TestHelpers.makeDisplay(uuid: "UUID-START")
         let harness = try makeHarness(displays: [display])
         defer { harness.cleanup() }
 
         let imageURL = harness.tempDir.appendingPathComponent("start.png")
-        try writeTinyPNG(to: imageURL)
+        try TestHelpers.writePNG(to: imageURL)
         _ = try harness.store.saveSource(from: imageURL)
 
         let statusReadsBeforeStart = harness.loginItemManager.statusReadCount
         harness.coordinator.start()
 
-        let didApply = await waitUntil {
+        await TestHelpers.assertEventually("Initial start reconcile should apply") {
             harness.coordinator.displayStates["UUID-START"] == .applied(wasUpscaled: false)
         }
-        XCTAssertTrue(didApply)
         XCTAssertEqual(harness.inspector.connectedDisplaysCallCount, 1)
         XCTAssertEqual(harness.loginItemManager.statusReadCount - statusReadsBeforeStart, 1)
         XCTAssertNil(harness.coordinator.previewImage)
@@ -1426,15 +1469,16 @@ final class WallpaperCoordinatorTests: XCTestCase {
         harness.coordinator.refreshPopoverState()
         XCTAssertEqual(harness.loginItemManager.statusReadCount - statusReadsBeforeRefresh, 1)
 
-        let didLoadPreview = await waitUntil { harness.coordinator.previewImage != nil }
-        XCTAssertTrue(didLoadPreview)
+        await TestHelpers.assertEventually("Preview image should load on popover refresh") {
+            harness.coordinator.previewImage != nil
+        }
     }
 
     // MARK: - Per-Display Overrides & Multi-Wallpaper Shuffle Flows
 
     @MainActor
     func testPerDisplayOverridesAndShufflePlaylistsRenderDeduplicatedAndPersistAcrossReconnect() async throws {
-        let builtIn = makeDisplay(
+        let builtIn = TestHelpers.makeDisplay(
             id: 1,
             uuid: "DISP-BUILTIN",
             name: "Built-in Retina",
@@ -1444,7 +1488,7 @@ final class WallpaperCoordinatorTests: XCTestCase {
             menuBarHeightPx: 74,
             isBuiltIn: true
         )
-        let external = makeDisplay(
+        let external = TestHelpers.makeDisplay(
             id: 2,
             uuid: "DISP-EXTERNAL",
             name: "Studio Display",
@@ -1461,24 +1505,22 @@ final class WallpaperCoordinatorTests: XCTestCase {
         let defaultImgURL = harness.tempDir.appendingPathComponent("default.png")
         let extImg1URL = harness.tempDir.appendingPathComponent("ext1.png")
         let extImg2URL = harness.tempDir.appendingPathComponent("ext2.png")
-        try writeColoredPNG(to: defaultImgURL, r: 0.1, g: 0.2, b: 0.9)
-        try writeColoredPNG(to: extImg1URL, r: 0.9, g: 0.2, b: 0.1)
-        try writeColoredPNG(to: extImg2URL, r: 0.1, g: 0.8, b: 0.2)
+        try TestHelpers.writePNG(to: defaultImgURL, r: 0.1, g: 0.2, b: 0.9)
+        try TestHelpers.writePNG(to: extImg1URL, r: 0.9, g: 0.2, b: 0.1)
+        try TestHelpers.writePNG(to: extImg2URL, r: 0.1, g: 0.8, b: 0.2)
 
         // Set shared default to defaultImgURL.
         harness.coordinator.importWallpapers(from: [defaultImgURL], append: false, for: .allDisplays)
-        let didApplyDefault = await waitUntil {
+        await TestHelpers.assertEventually("Default import should apply") {
             !harness.coordinator.isSyncing && harness.applier.applyCalls.count == 1
         }
-        XCTAssertTrue(didApplyDefault)
 
         // Customize external display with a 2-image shuffle playlist.
         harness.coordinator.selectScope(.display(uuid: external.uuid))
         harness.coordinator.importWallpapers(from: [extImg1URL, extImg2URL], append: false, for: .display(uuid: external.uuid))
-        let didApplyOverride = await waitUntil {
+        await TestHelpers.assertEventually("External override import should apply") {
             !harness.coordinator.isSyncing && harness.applier.applyCalls.count == 2
         }
-        XCTAssertTrue(didApplyOverride)
         XCTAssertTrue(harness.coordinator.hasOverride(for: external.uuid))
         XCTAssertFalse(harness.coordinator.hasOverride(for: builtIn.uuid))
         XCTAssertEqual(harness.coordinator.effectiveAssetCount(for: builtIn.uuid), 1)
@@ -1498,10 +1540,9 @@ final class WallpaperCoordinatorTests: XCTestCase {
 
         // Update shuffle interval and order for external display.
         harness.coordinator.updateShuffleInterval(.everyHour, for: .display(uuid: external.uuid))
-        let didUpdateInterval = await waitUntil {
+        await TestHelpers.assertEventually("Interval update should apply") {
             !harness.coordinator.isSyncing && harness.applier.applyCalls.count == 3
         }
-        XCTAssertTrue(didUpdateInterval)
         if case let .shuffle(_, updatedSettings) = harness.applier.applyCalls.last?.displayAssignments[external.uuid] {
             XCTAssertEqual(updatedSettings.interval, .everyHour)
         } else {
@@ -1528,12 +1569,11 @@ final class WallpaperCoordinatorTests: XCTestCase {
         // Removing the override reverts external display to shared default.
         let applyCountBeforeRevert = harness.applier.applyCalls.count
         harness.coordinator.useDefaultForDisplay(external.uuid)
-        let didRevert = await waitUntil {
+        await TestHelpers.assertEventually("Reverting override should re-apply default") {
             !harness.coordinator.isSyncing
                 && !harness.coordinator.hasOverride(for: external.uuid)
                 && harness.applier.applyCalls.count == applyCountBeforeRevert + 1
         }
-        XCTAssertTrue(didRevert)
         guard case .single = harness.applier.applyCalls.last?.displayAssignments[external.uuid] else {
             XCTFail("Expected external display to revert to single default wallpaper")
             return
@@ -1541,57 +1581,128 @@ final class WallpaperCoordinatorTests: XCTestCase {
     }
 
     @MainActor
+    func testUpdateShuffleOrderRandomPassesForceTrueToApplier() async throws {
+        let display = TestHelpers.makeDisplay(id: 1, uuid: "DISP-SHUFFLE")
+        let harness = try makeHarness(displays: [display])
+        defer { harness.cleanup() }
+
+        let img1 = harness.tempDir.appendingPathComponent("shuffle1.png")
+        let img2 = harness.tempDir.appendingPathComponent("shuffle2.png")
+        try TestHelpers.writePNG(to: img1, r: 0.2, g: 0.7, b: 0.3)
+        try TestHelpers.writePNG(to: img2, r: 0.7, g: 0.2, b: 0.6)
+
+        harness.coordinator.importWallpapers(from: [img1, img2], append: false, for: .allDisplays)
+        await TestHelpers.assertEventually("Initial shuffle import should apply") {
+            !harness.coordinator.isSyncing && harness.applier.applyCalls.count == 1
+        }
+        XCTAssertEqual(harness.applier.applyCalls[0].force, false)
+
+        harness.coordinator.updateShuffleOrder(.sequential, for: .allDisplays)
+        await TestHelpers.assertEventually("Sequential order update should apply") {
+            !harness.coordinator.isSyncing && harness.applier.applyCalls.count == 2
+        }
+        XCTAssertEqual(harness.applier.applyCalls[1].force, false)
+        if case let .shuffle(_, sequentialSettings) = harness.applier.applyCalls[1].displayAssignments[display.uuid] {
+            XCTAssertEqual(sequentialSettings.order, .sequential)
+        } else {
+            XCTFail("Expected shuffle assignment after sequential order update")
+        }
+
+        harness.coordinator.updateShuffleOrder(.random, for: .allDisplays)
+        await TestHelpers.assertEventually("Random order update should apply with force: true") {
+            !harness.coordinator.isSyncing && harness.applier.applyCalls.count == 3
+        }
+        XCTAssertEqual(harness.applier.applyCalls[2].force, true)
+        if case let .shuffle(_, randomSettings) = harness.applier.applyCalls[2].displayAssignments[display.uuid] {
+            XCTAssertEqual(randomSettings.order, .random)
+        } else {
+            XCTFail("Expected shuffle assignment after random order update")
+        }
+    }
+
+    @MainActor
     func testRemovingLastAssetFromOverrideRevertsDisplayToDefault() async throws {
-        let builtIn = makeDisplay(id: 1, uuid: "DISP-A", name: "Built-in", isBuiltIn: true)
-        let external = makeDisplay(id: 2, uuid: "DISP-B", name: "External", isBuiltIn: false)
+        let builtIn = TestHelpers.makeDisplay(id: 1, uuid: "DISP-A", name: "Built-in", isBuiltIn: true)
+        let external = TestHelpers.makeDisplay(id: 2, uuid: "DISP-B", name: "External", isBuiltIn: false)
 
         let harness = try makeHarness(displays: [builtIn, external])
         defer { harness.cleanup() }
 
         let imgA = harness.tempDir.appendingPathComponent("a.png")
         let imgB = harness.tempDir.appendingPathComponent("b.png")
-        try writeColoredPNG(to: imgA, r: 0.2, g: 0.3, b: 0.4)
-        try writeColoredPNG(to: imgB, r: 0.8, g: 0.7, b: 0.1)
+        try TestHelpers.writePNG(to: imgA, r: 0.2, g: 0.3, b: 0.4)
+        try TestHelpers.writePNG(to: imgB, r: 0.8, g: 0.7, b: 0.1)
 
         harness.coordinator.importWallpapers(from: [imgA], append: false, for: .allDisplays)
-        _ = await waitUntil { !harness.coordinator.isSyncing && harness.applier.applyCalls.count == 1 }
+        await TestHelpers.assertEventually("Default import should complete") {
+            !harness.coordinator.isSyncing && harness.applier.applyCalls.count == 1
+        }
 
         harness.coordinator.importWallpapers(from: [imgB], append: false, for: .display(uuid: external.uuid))
-        _ = await waitUntil { !harness.coordinator.isSyncing && harness.applier.applyCalls.count == 2 }
+        await TestHelpers.assertEventually("Override import should complete") {
+            !harness.coordinator.isSyncing && harness.applier.applyCalls.count == 2
+        }
         XCTAssertTrue(harness.coordinator.hasOverride(for: external.uuid))
 
         let overrideAssetID = try XCTUnwrap(harness.coordinator.library.displayOverrides[external.uuid]?.assetIDs.first)
         harness.coordinator.removeAsset(overrideAssetID, from: .display(uuid: external.uuid))
 
-        let didRevert = await waitUntil {
+        await TestHelpers.assertEventually("Removing last override asset should revert to default") {
             !harness.coordinator.isSyncing
                 && !harness.coordinator.hasOverride(for: external.uuid)
                 && harness.applier.applyCalls.count == 3
         }
-        XCTAssertTrue(didRevert)
         XCTAssertEqual(harness.coordinator.effectiveAssetCount(for: external.uuid), 1)
     }
 
-    private func writeColoredPNG(to url: URL, r: CGFloat, g: CGFloat, b: CGFloat) throws {
-        let space = CGColorSpace(name: CGColorSpace.sRGB)!
-        let ctx = try XCTUnwrap(
-            CGContext(
-                data: nil,
-                width: 16,
-                height: 16,
-                bitsPerComponent: 8,
-                bytesPerRow: 64,
-                space: space,
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-            )
+    @MainActor
+    func testRemoveLastAssetClearsFallbackModeStatusMessageAndPrunesRenderedCache() async throws {
+        let display = TestHelpers.makeDisplay(id: 1, uuid: "DISP-MAIN")
+        let harness = try makeHarness(displays: [display])
+        defer { harness.cleanup() }
+
+        harness.renderer.configure(defaultWasUpscaled: true)
+        harness.applier.configure(
+            nextApplyMode: .workspaceFallback(reason: "Index.plist unavailable", failedDisplayUUIDs: [])
         )
-        ctx.setFillColor(red: r, green: g, blue: b, alpha: 1.0)
-        ctx.fill(CGRect(x: 0, y: 0, width: 16, height: 16))
-        let image = try XCTUnwrap(ctx.makeImage())
-        let destination = try XCTUnwrap(
-            CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil)
+
+        let imgURL = harness.tempDir.appendingPathComponent("only.png")
+        try TestHelpers.writePNG(to: imgURL)
+
+        harness.coordinator.importWallpapers(from: [imgURL], append: false, for: .allDisplays)
+        await TestHelpers.assertEventually("Import in fallback mode should apply") {
+            !harness.coordinator.isSyncing
+                && harness.applier.applyCalls.count == 1
+                && harness.coordinator.isFallbackMode
+        }
+
+        XCTAssertNotNil(harness.coordinator.statusMessage)
+        let source = try XCTUnwrap(harness.coordinator.sourceWallpaper)
+        let renderedURL = harness.store.renderedURL(
+            for: source,
+            display: display,
+            cornerRadiusPoints: harness.renderer.cornerRadiusPoints
         )
-        CGImageDestinationAddImage(destination, image, nil)
-        XCTAssertTrue(CGImageDestinationFinalize(destination))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: renderedURL.path))
+        XCTAssertNotNil(harness.userDefaults.object(forKey: WallpaperCoordinator.upscaledFlagsKey))
+
+        harness.coordinator.removeAsset(source.sha256Prefix, from: .allDisplays)
+
+        await TestHelpers.assertEventually("Removing last asset should clear library and sync state") {
+            !harness.coordinator.isSyncing && harness.coordinator.library.isEmpty
+        }
+
+        XCTAssertFalse(harness.coordinator.isFallbackMode)
+        XCTAssertNil(harness.coordinator.statusMessage)
+        XCTAssertEqual(harness.coordinator.displayStates[display.uuid], .idle)
+        XCTAssertNil(harness.userDefaults.object(forKey: WallpaperCoordinator.upscaledFlagsKey))
+
+        await TestHelpers.assertEventually("Rendered cache should be pruned when last asset is removed") {
+            let items = (try? FileManager.default.contentsOfDirectory(
+                at: harness.store.renderedDirectory,
+                includingPropertiesForKeys: nil
+            )) ?? []
+            return items.isEmpty
+        }
     }
 }

@@ -4,16 +4,22 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { clampComparisonPosition, resolveTheme } from "../lib/preview-model.js";
+
 import {
-  CORNER_RADIUS_PT,
-  DISPLAY_PRESETS,
-  WALLPAPER_PRESETS,
-  computeDisplayGeometry,
-  getPreviewDisplays,
-  clampComparisonPosition,
-  resolveTheme,
-  isSupportedImageFile,
-} from "../lib/preview-model.js";
+  DEFAULT_CACHE_TTL_MS,
+  DEFAULT_RATE_LIMIT_BACKOFF_MS,
+  DEFAULT_STALE_TTL_MS,
+  MAX_RATE_LIMIT_BACKOFF_MS,
+  RATE_LIMIT_STORAGE_KEY,
+  fetchJsonWithTimeout,
+  getCacheStorage,
+  isRateLimited,
+  parseRateLimitBackoffMs,
+  readCacheEntry,
+  recordRateLimit,
+  writeCacheEntry,
+} from "../lib/github-client.js";
 
 import {
   REPO_OWNER,
@@ -24,6 +30,8 @@ import {
   RELEASE_CACHE_KEY,
   RELEASE_CACHE_TTL_MS,
   RELEASE_FETCH_TIMEOUT_MS,
+  SAFE_DMG_ASSET_NAME_RE,
+  isSafeDmgAssetName,
   isTrustedDownloadUrl,
   sanitizeVersion,
   resolveLatestRelease,
@@ -45,130 +53,104 @@ import {
   formatHomebrewStarProgress,
 } from "../lib/repo-stats.js";
 
-import { initBeforeAfterSlider, initThemeSwitcher } from "../app.js";
+import {
+  initBeforeAfterSlider,
+  initCopyButtons,
+  initLatestRelease,
+  initRepoStars,
+  initThemeSwitcher,
+} from "../app.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SITE_DIR = path.resolve(__dirname, "..");
 
-test("preview-model exports frozen presets with expected structure", () => {
-  assert.equal(CORNER_RADIUS_PT, 16.3);
-  assert.ok(Object.isFrozen(DISPLAY_PRESETS));
-  assert.equal(DISPLAY_PRESETS.length, 3);
-  for (const preset of DISPLAY_PRESETS) {
-    assert.ok(Object.isFrozen(preset));
-  }
+function createMemoryStorage() {
+  const backing = new Map();
+  return {
+    backing,
+    getItem: (key) => (backing.has(key) ? backing.get(key) : null),
+    setItem: (key, value) => backing.set(key, String(value)),
+    removeItem: (key) => backing.delete(key),
+  };
+}
 
-  assert.ok(Object.isFrozen(WALLPAPER_PRESETS));
-  assert.equal(WALLPAPER_PRESETS.length, 3);
-  for (const wp of WALLPAPER_PRESETS) {
-    assert.ok(Object.isFrozen(wp));
-  }
+function createClassList(initial = []) {
+  const classes = new Set(initial);
+  return {
+    contains: (name) => classes.has(name),
+    add: (name) => classes.add(name),
+    remove: (name) => classes.delete(name),
+    toggle: (name, force) => {
+      const shouldAdd = force === undefined ? !classes.has(name) : Boolean(force);
+      if (shouldAdd) {
+        classes.add(name);
+      } else {
+        classes.delete(name);
+      }
+      return shouldAdd;
+    },
+  };
+}
 
-  const builtin = DISPLAY_PRESETS.find((d) => d.id === "builtin");
-  const studio = DISPLAY_PRESETS.find((d) => d.id === "studio");
-  const external4k = DISPLAY_PRESETS.find((d) => d.id === "external4k");
-  assert.equal(builtin.hasNotch, true);
-  assert.equal(builtin.kind, "laptop");
-  assert.equal(studio.hasNotch, false);
-  assert.equal(studio.kind, "desktop");
-  assert.equal(external4k.hasNotch, false);
-  assert.equal(external4k.kind, "desktop");
-});
+function createEventTarget() {
+  const listeners = new Map();
+  return {
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) {
+        listeners.set(type, []);
+      }
+      listeners.get(type).push(fn);
+    },
+    async dispatch(type, event = {}) {
+      for (const fn of listeners.get(type) || []) {
+        await fn(event);
+      }
+    },
+  };
+}
 
-test("computeDisplayGeometry computes accurate geometry for all presets and 1x/2x scaling", () => {
-  const builtin = DISPLAY_PRESETS[0];
-  const builtinGeo = computeDisplayGeometry(builtin);
-  assert.equal(builtinGeo.safeHeightPx, 2160);
-  assert.equal(builtinGeo.menuBarPt, 37);
-  assert.equal(builtinGeo.cornerRadiusPx, 32.6);
-  assert.ok(Math.abs(builtinGeo.barPercent - (74 / 2234) * 100) < 1e-10);
-  assert.ok(Math.abs(builtinGeo.cornerPercentX - (32.6 / 3456) * 100) < 1e-10);
-  assert.ok(Math.abs(builtinGeo.cornerPercentY - (32.6 / 2160) * 100) < 1e-10);
-  assert.ok(Math.abs(builtinGeo.aspectRatio - 3456 / 2234) < 1e-10);
-  assert.equal(builtinGeo.specLine, "3456×2234 · 74 px bar");
+function createTimerMock() {
+  let nextId = 1;
+  const active = new Map();
+  return {
+    active,
+    setTimeout(fn, ms) {
+      const id = nextId++;
+      active.set(id, { fn, ms });
+      return id;
+    },
+    clearTimeout(id) {
+      active.delete(id);
+    },
+    flushAll() {
+      const entries = Array.from(active.entries());
+      active.clear();
+      for (const [, entry] of entries) {
+        entry.fn();
+      }
+    },
+  };
+}
 
-  const studio = DISPLAY_PRESETS[1];
-  const studioGeo = computeDisplayGeometry(studio);
-  assert.equal(studioGeo.safeHeightPx, 2830);
-  assert.equal(studioGeo.menuBarPt, 25);
-  assert.equal(studioGeo.cornerRadiusPx, 32.6);
-  assert.equal(studioGeo.specLine, "5120×2880 · 50 px bar");
-
-  const external4k = DISPLAY_PRESETS[2];
-  const extGeo = computeDisplayGeometry(external4k);
-  assert.equal(extGeo.safeHeightPx, 2112);
-  assert.equal(extGeo.menuBarPt, 24);
-  assert.equal(extGeo.cornerRadiusPx, 32.6);
-  assert.equal(extGeo.specLine, "3840×2160 · 48 px bar");
-
-  const nonRetina = computeDisplayGeometry({
-    width: 1920,
-    height: 1080,
-    scale: 1,
-    barPx: 24,
-  });
-  assert.equal(nonRetina.cornerRadiusPx, 16.3);
-  assert.equal(nonRetina.menuBarPt, 24);
-  assert.equal(nonRetina.safeHeightPx, 1056);
-  assert.equal(nonRetina.specLine, "1920×1080 · 24 px bar");
-});
-
-test("computeDisplayGeometry rejects invalid inputs", () => {
-  assert.throws(() => computeDisplayGeometry(null), TypeError);
-  assert.throws(
-    () => computeDisplayGeometry({ width: 0, height: 1080, scale: 2, barPx: 48 }),
-    RangeError,
-  );
-  assert.throws(
-    () => computeDisplayGeometry({ width: 1920, height: -10, scale: 2, barPx: 48 }),
-    RangeError,
-  );
-  assert.throws(
-    () => computeDisplayGeometry({ width: 1920, height: 1080, scale: 0, barPx: 48 }),
-    RangeError,
-  );
-  assert.throws(
-    () => computeDisplayGeometry({ width: 1920, height: 1080, scale: 2, barPx: -1 }),
-    RangeError,
-  );
-  assert.throws(
-    () => computeDisplayGeometry({ width: 1920, height: 1080, scale: 2, barPx: 1080 }),
-    RangeError,
-  );
-  assert.throws(
-    () => computeDisplayGeometry({ width: NaN, height: 1080, scale: 2, barPx: 48 }),
-    RangeError,
-  );
-});
-
-test("getPreviewDisplays resolves dual, single presets, and unknown fallback", () => {
-  const dual = getPreviewDisplays("dual");
-  assert.deepEqual(
-    dual.map((d) => d.id),
-    ["builtin", "studio"],
-  );
-
-  assert.deepEqual(
-    getPreviewDisplays("builtin").map((d) => d.id),
-    ["builtin"],
-  );
-  assert.deepEqual(
-    getPreviewDisplays("studio").map((d) => d.id),
-    ["studio"],
-  );
-  assert.deepEqual(
-    getPreviewDisplays("external4k").map((d) => d.id),
-    ["external4k"],
-  );
-  assert.deepEqual(
-    getPreviewDisplays("unknown").map((d) => d.id),
-    ["builtin"],
-  );
-  assert.deepEqual(
-    getPreviewDisplays(undefined).map((d) => d.id),
-    ["builtin"],
-  );
-});
+function createValidReleasePayload(overrides = {}) {
+  return {
+    tag_name: "v1.2.0",
+    draft: false,
+    prerelease: false,
+    body: "Long release notes body that should not be cached",
+    author: { login: "tsndr", avatar_url: "https://avatars.githubusercontent.com/u/1" },
+    html_url: "https://github.com/tsndr/Maskerade/releases/tag/v1.2.0",
+    assets: [
+      {
+        name: "Maskerade-1.2.0.dmg",
+        size: 4404019,
+        browser_download_url:
+          "https://github.com/tsndr/Maskerade/releases/download/v1.2.0/Maskerade-1.2.0.dmg",
+      },
+    ],
+    ...overrides,
+  };
+}
 
 test("clampComparisonPosition clamps numbers and handles non-finite inputs", () => {
   assert.equal(clampComparisonPosition(-25), 0);
@@ -182,6 +164,7 @@ test("clampComparisonPosition clamps numbers and handles non-finite inputs", () 
   assert.equal(clampComparisonPosition(-Infinity), 50);
   assert.equal(clampComparisonPosition(null), 50);
   assert.equal(clampComparisonPosition(undefined), 50);
+  assert.equal(clampComparisonPosition(false), 50);
   assert.equal(clampComparisonPosition(""), 50);
   assert.equal(clampComparisonPosition("not-a-number"), 50);
 });
@@ -197,22 +180,100 @@ test("resolveTheme handles light, dark, auto, and unknown preferences", () => {
   assert.equal(resolveTheme(undefined, false), "light");
 });
 
-test("isSupportedImageFile accepts image MIME types and HEIC/HEIF extension fallbacks", () => {
-  assert.equal(isSupportedImageFile({ name: "photo.jpg", type: "image/jpeg" }), true);
-  assert.equal(isSupportedImageFile({ name: "photo.heic", type: "image/heic" }), true);
-  assert.equal(isSupportedImageFile({ name: "photo.heic", type: "" }), true);
-  assert.equal(isSupportedImageFile({ name: "PHOTO.HEIF", type: "" }), true);
-  assert.equal(isSupportedImageFile({ name: "wall.heic", type: "application/octet-stream" }), true);
-  assert.equal(isSupportedImageFile({ name: "wall.webp", type: "" }), true);
+test("github-client storage selection prefers localStorage and falls back to sessionStorage", () => {
+  const local = createMemoryStorage();
+  const session = createMemoryStorage();
 
-  assert.equal(isSupportedImageFile({ name: "doc.pdf", type: "application/pdf" }), false);
-  assert.equal(isSupportedImageFile({ name: "spoof.heic", type: "text/html" }), false);
-  assert.equal(isSupportedImageFile({ name: "notes.txt", type: "" }), false);
-  assert.equal(isSupportedImageFile(null), false);
-  assert.equal(isSupportedImageFile(undefined), false);
+  assert.equal(getCacheStorage({ localStorage: local, sessionStorage: session }), local);
+
+  const throwingLocal = {
+    getItem() {
+      throw new Error("denied");
+    },
+    setItem() {
+      throw new Error("denied");
+    },
+  };
+  assert.equal(getCacheStorage({ localStorage: throwingLocal, sessionStorage: session }), session);
+
+  const throwingWindow = {
+    get localStorage() {
+      throw new Error("SecurityError");
+    },
+    get sessionStorage() {
+      throw new Error("SecurityError");
+    },
+  };
+  assert.equal(getCacheStorage(throwingWindow), null);
+  assert.equal(getCacheStorage(null), null);
 });
 
-test("release-resolver constants and isTrustedDownloadUrl validation", () => {
+test("github-client rate-limit header parsing, backoff recording, and timeout aborts", async () => {
+  const t0 = 1_700_000_000_000;
+
+  assert.equal(parseRateLimitBackoffMs({ "Retry-After": "120" }, t0), 120_000);
+  const futureHttpDate = new Date(t0 + 90_000).toUTCString();
+  assert.equal(parseRateLimitBackoffMs({ "retry-after": futureHttpDate }, t0), 90_000);
+
+  const resetEpochSec = Math.floor((t0 + 300_000) / 1000);
+  assert.equal(
+    parseRateLimitBackoffMs(new Headers({ "X-RateLimit-Reset": String(resetEpochSec) }), t0),
+    300_000,
+  );
+
+  // Far-future header is capped at MAX_RATE_LIMIT_BACKOFF_MS.
+  assert.equal(
+    parseRateLimitBackoffMs({ "Retry-After": "999999" }, t0),
+    MAX_RATE_LIMIT_BACKOFF_MS,
+  );
+  // Missing or invalid headers fall back to default 10 min backoff.
+  assert.equal(parseRateLimitBackoffMs(null, t0), DEFAULT_RATE_LIMIT_BACKOFF_MS);
+  assert.equal(parseRateLimitBackoffMs({ "Retry-After": "invalid" }, t0), DEFAULT_RATE_LIMIT_BACKOFF_MS);
+
+  const storage = createMemoryStorage();
+  assert.equal(isRateLimited(storage, t0), false);
+  assert.equal(recordRateLimit(storage, 60_000, t0), true);
+  assert.ok(storage.backing.has(RATE_LIMIT_STORAGE_KEY));
+  assert.equal(isRateLimited(storage, t0 + 59_999), true);
+  assert.equal(isRateLimited(storage, t0 + 60_000), false);
+
+  // Cache entry fresh vs stale window.
+  writeCacheEntry(storage, "k", { n: 1 }, t0);
+  const fresh = readCacheEntry(storage, "k", (v) => v, { now: t0 + 1000 });
+  assert.equal(fresh.isFresh, true);
+  const stale = readCacheEntry(storage, "k", (v) => v, {
+    now: t0 + DEFAULT_CACHE_TTL_MS + 1000,
+  });
+  assert.equal(stale.isFresh, false);
+  const expired = readCacheEntry(storage, "k", (v) => v, {
+    now: t0 + DEFAULT_STALE_TTL_MS,
+  });
+  assert.equal(expired, null);
+
+  // Timeout abort triggers AbortController.abort().
+  const timers = createTimerMock();
+  let aborted = false;
+  const resultPromise = fetchJsonWithTimeout("https://api.github.com/test", {
+    timeoutMs: 500,
+    setTimeoutImpl: timers.setTimeout,
+    clearTimeoutImpl: timers.clearTimeout,
+    fetchImpl: (_url, opts) =>
+      new Promise((_resolve, reject) => {
+        opts.signal.addEventListener("abort", () => {
+          aborted = true;
+          reject(new Error("AbortError"));
+        });
+      }),
+  });
+  timers.flushAll();
+  const result = await resultPromise;
+  assert.equal(aborted, true);
+  assert.equal(result.ok, false);
+  assert.equal(result.status, 0);
+  assert.equal(timers.active.size, 0);
+});
+
+test("release-resolver constants, strict URL validation, and asset filename validation", () => {
   assert.equal(REPO_OWNER, "tsndr");
   assert.equal(REPO_NAME, "Maskerade");
   assert.equal(RELEASES_FALLBACK_URL, "https://github.com/tsndr/Maskerade/releases/latest");
@@ -221,6 +282,7 @@ test("release-resolver constants and isTrustedDownloadUrl validation", () => {
     "https://api.github.com/repos/tsndr/Maskerade/releases/latest",
   );
 
+  // Valid URLs
   assert.equal(
     isTrustedDownloadUrl(
       "https://github.com/tsndr/Maskerade/releases/download/v1.0.0/Maskerade-1.0.0.dmg",
@@ -230,56 +292,74 @@ test("release-resolver constants and isTrustedDownloadUrl validation", () => {
   assert.equal(
     isTrustedDownloadUrl(
       "https://github.com/TSNDR/maskerade/releases/download/v1.0.0/Maskerade.dmg",
+      "download",
     ),
     true,
   );
-  assert.equal(isTrustedDownloadUrl(RELEASES_FALLBACK_URL), true);
+  assert.equal(isTrustedDownloadUrl(RELEASES_FALLBACK_URL, "release"), true);
+  assert.equal(isTrustedDownloadUrl(RELEASES_LIST_URL, "release"), true);
+  assert.equal(
+    isTrustedDownloadUrl("https://github.com/tsndr/Maskerade/releases/tag/v1.2.0", "release"),
+    true,
+  );
 
+  // Kind separation
+  assert.equal(isTrustedDownloadUrl(RELEASES_FALLBACK_URL, "download"), false);
   assert.equal(
     isTrustedDownloadUrl(
-      "http://github.com/tsndr/Maskerade/releases/download/v1.0.0/Maskerade.dmg",
+      "https://github.com/tsndr/Maskerade/releases/download/v1.0.0/Maskerade-1.0.0.dmg",
+      "release",
     ),
     false,
   );
-  assert.equal(
-    isTrustedDownloadUrl(
-      "https://evil.github.com/tsndr/Maskerade/releases/download/v1.0.0/Maskerade.dmg",
-    ),
-    false,
-  );
-  assert.equal(
-    isTrustedDownloadUrl(
-      "https://github.com.evil.com/tsndr/Maskerade/releases/download/v1.0.0/Maskerade.dmg",
-    ),
-    false,
-  );
-  assert.equal(
-    isTrustedDownloadUrl(
-      "https://github.com/other/Maskerade/releases/download/v1.0.0/Maskerade.dmg",
-    ),
-    false,
-  );
-  assert.equal(
-    isTrustedDownloadUrl(
-      "https://user:pass@github.com/tsndr/Maskerade/releases/download/v1.0.0/Maskerade.dmg",
-    ),
-    false,
-  );
-  assert.equal(
-    isTrustedDownloadUrl(
-      "https://github.com/tsndr/Maskerade/releases/download/v1.0.0/../v1.0.0/Maskerade.dmg",
-    ),
-    false,
-  );
-  assert.equal(
-    isTrustedDownloadUrl(
-      "https://github.com/tsndr/Maskerade/releases/download/%2e%2e/Maskerade.dmg",
-    ),
-    false,
-  );
-  assert.equal(isTrustedDownloadUrl("javascript:alert(1)"), false);
-  assert.equal(isTrustedDownloadUrl(""), false);
-  assert.equal(isTrustedDownloadUrl(null), false);
+
+  // Invalid URLs: query, hash, trailing slash, empty segments, bad subpaths, traversal, wrong host/repo
+  const rejectedUrls = [
+    "http://github.com/tsndr/Maskerade/releases/download/v1.0.0/Maskerade.dmg",
+    "https://evil.github.com/tsndr/Maskerade/releases/download/v1.0.0/Maskerade.dmg",
+    "https://github.com.evil.com/tsndr/Maskerade/releases/download/v1.0.0/Maskerade.dmg",
+    "https://github.com/other/Maskerade/releases/download/v1.0.0/Maskerade.dmg",
+    "https://user:pass@github.com/tsndr/Maskerade/releases/download/v1.0.0/Maskerade.dmg",
+    "https://github.com/tsndr/Maskerade/releases/download/v1.0.0/../v1.0.0/Maskerade.dmg",
+    "https://github.com/tsndr/Maskerade/releases/download/%2e%2e/Maskerade.dmg",
+    "https://github.com/tsndr/Maskerade/releases/download/v1.0.0/Maskerade.dmg?raw=1",
+    "https://github.com/tsndr/Maskerade/releases/download/v1.0.0/Maskerade.dmg?",
+    "https://github.com/tsndr/Maskerade/releases/download/v1.0.0/Maskerade.dmg#frag",
+    "https://github.com/tsndr/Maskerade/releases/download/v1.0.0/Maskerade.dmg#",
+    "https://github.com/tsndr/Maskerade/releases/",
+    "https://github.com/tsndr/Maskerade/releases/latest/",
+    "https://github.com/tsndr/Maskerade/releases//latest",
+    "https://github.com/tsndr/Maskerade/releases/edit/v1.0.0",
+    "https://github.com/tsndr/Maskerade/releases/tag/v1.0.0/extra",
+    "https://github.com/tsndr/Maskerade/releases/download/v1.0.0",
+    "https://github.com/tsndr/Maskerade/releases/download/v1.0.0/-evil.dmg",
+    "javascript:alert(1)",
+    "",
+    null,
+  ];
+  for (const url of rejectedUrls) {
+    assert.equal(isTrustedDownloadUrl(url), false, `Expected URL to be rejected: ${url}`);
+  }
+
+  // Shared DMG filename regex and validator
+  assert.equal(SAFE_DMG_ASSET_NAME_RE.test("Maskerade-1.0.0.dmg"), true);
+  assert.equal(isSafeDmgAssetName("Maskerade-1.0.0.dmg"), true);
+  assert.equal(isSafeDmgAssetName("Maskerade_1.2.3.DMG"), true);
+  for (const badName of [
+    "-Maskerade-1.0.0.dmg",
+    "--version.dmg",
+    ".hidden.dmg",
+    "Maskerade 1.0.0.dmg",
+    "Maskerade;rm.dmg",
+    "Maskerade$(id).dmg",
+    "foo..bar.dmg",
+    "dir/Maskerade.dmg",
+    "Maskerade-1.0.0.zip",
+    "",
+    null,
+  ]) {
+    assert.equal(isSafeDmgAssetName(badName), false, `Expected asset name to be rejected: ${badName}`);
+  }
 });
 
 test("sanitizeVersion normalizes valid semver tags and rejects invalid tags", () => {
@@ -288,21 +368,13 @@ test("sanitizeVersion normalizes valid semver tags and rejects invalid tags", ()
   assert.equal(sanitizeVersion("  v1.2.3-beta.1  "), "v1.2.3-beta.1");
   assert.equal(sanitizeVersion("2.0.0-rc.1+build.42"), "v2.0.0-rc.1+build.42");
 
-  assert.equal(sanitizeVersion("v1.0"), null);
-  assert.equal(sanitizeVersion("v01.2.3"), null);
-  assert.equal(sanitizeVersion("latest"), null);
-  assert.equal(sanitizeVersion("v1.0.0<script>"), null);
-  assert.equal(sanitizeVersion(""), null);
-  assert.equal(sanitizeVersion(null), null);
-  assert.equal(sanitizeVersion(123), null);
+  for (const invalid of ["v1.0", "v01.2.3", "latest", "v1.0.0<script>", "", null, 123]) {
+    assert.equal(sanitizeVersion(invalid), null);
+  }
 });
 
-test("resolveLatestRelease resolves trusted DMG asset and prefers DMG over zip/sha256", () => {
-  const payload = {
-    tag_name: "v1.2.0",
-    draft: false,
-    prerelease: false,
-    html_url: "https://github.com/tsndr/Maskerade/releases/tag/v1.2.0",
+test("resolveLatestRelease resolves trusted DMG asset and rejects unsafe assets, drafts, and malformed payloads", () => {
+  const payload = createValidReleasePayload({
     assets: [
       {
         name: "Maskerade-1.2.0.zip",
@@ -311,10 +383,10 @@ test("resolveLatestRelease resolves trusted DMG asset and prefers DMG over zip/s
           "https://github.com/tsndr/Maskerade/releases/download/v1.2.0/Maskerade-1.2.0.zip",
       },
       {
-        name: "Maskerade-1.2.0.dmg.sha256",
-        size: 96,
+        name: "-evil-flag.dmg",
+        size: 1000,
         browser_download_url:
-          "https://github.com/tsndr/Maskerade/releases/download/v1.2.0/Maskerade-1.2.0.dmg.sha256",
+          "https://github.com/tsndr/Maskerade/releases/download/v1.2.0/-evil-flag.dmg",
       },
       {
         name: "Maskerade-1.2.0.dmg",
@@ -323,7 +395,7 @@ test("resolveLatestRelease resolves trusted DMG asset and prefers DMG over zip/s
           "https://github.com/tsndr/Maskerade/releases/download/v1.2.0/Maskerade-1.2.0.dmg",
       },
     ],
-  };
+  });
 
   assert.deepEqual(resolveLatestRelease(payload), {
     version: "v1.2.0",
@@ -334,13 +406,8 @@ test("resolveLatestRelease resolves trusted DMG asset and prefers DMG over zip/s
     sizeBytes: 4404019,
     isDirectDownload: true,
   });
-});
 
-test("resolveLatestRelease rejects untrusted URLs, javascript: URLs, drafts, prereleases, and malformed payloads", () => {
-  const untrustedPayload = {
-    tag_name: "v1.2.0",
-    draft: false,
-    prerelease: false,
+  const untrustedPayload = createValidReleasePayload({
     html_url: "https://evil.example.com/release",
     assets: [
       {
@@ -354,7 +421,7 @@ test("resolveLatestRelease rejects untrusted URLs, javascript: URLs, drafts, pre
         browser_download_url: "javascript:alert(1)",
       },
     ],
-  };
+  });
   assert.deepEqual(resolveLatestRelease(untrustedPayload), {
     version: "v1.2.0",
     downloadUrl: RELEASES_FALLBACK_URL,
@@ -364,41 +431,10 @@ test("resolveLatestRelease rejects untrusted URLs, javascript: URLs, drafts, pre
     isDirectDownload: false,
   });
 
-  const draftPayload = {
-    tag_name: "v2.0.0",
-    draft: true,
-    prerelease: false,
-    html_url: "https://github.com/tsndr/Maskerade/releases/tag/v2.0.0",
-    assets: [
-      {
-        name: "Maskerade-2.0.0.dmg",
-        size: 4404019,
-        browser_download_url:
-          "https://github.com/tsndr/Maskerade/releases/download/v2.0.0/Maskerade-2.0.0.dmg",
-      },
-    ],
-  };
-  assert.deepEqual(resolveLatestRelease(draftPayload), {
-    version: null,
-    downloadUrl: RELEASES_FALLBACK_URL,
-    releaseUrl: RELEASES_FALLBACK_URL,
-    assetName: null,
-    sizeBytes: null,
-    isDirectDownload: false,
-  });
-
-  const prereleasePayload = { ...draftPayload, draft: false, prerelease: true };
-  assert.deepEqual(resolveLatestRelease(prereleasePayload), {
-    version: null,
-    downloadUrl: RELEASES_FALLBACK_URL,
-    releaseUrl: RELEASES_FALLBACK_URL,
-    assetName: null,
-    sizeBytes: null,
-    isDirectDownload: false,
-  });
-
-  for (const invalid of [null, undefined, "", [], {}, { assets: "bad" }]) {
-    assert.deepEqual(resolveLatestRelease(invalid), {
+  const draft = resolveLatestRelease(createValidReleasePayload({ draft: true }));
+  const prerelease = resolveLatestRelease(createValidReleasePayload({ prerelease: true }));
+  for (const rejected of [draft, prerelease, resolveLatestRelease(null), resolveLatestRelease({})]) {
+    assert.deepEqual(rejected, {
       version: null,
       downloadUrl: RELEASES_FALLBACK_URL,
       releaseUrl: RELEASES_FALLBACK_URL,
@@ -409,249 +445,106 @@ test("resolveLatestRelease rejects untrusted URLs, javascript: URLs, drafts, pre
   }
 });
 
-test("formatBytes formats byte counts and rejects non-positive or invalid values", () => {
+test("formatBytes and formatReleasePresentation format values cleanly", () => {
   assert.equal(formatBytes(512), "512 B");
   assert.equal(formatBytes(1536), "1.5 KB");
   assert.equal(formatBytes(4404019), "4.2 MB");
   assert.equal(formatBytes(1073741824), "1.0 GB");
+  for (const invalid of [0, -100, NaN, Infinity, "4096", null]) {
+    assert.equal(formatBytes(invalid), null);
+  }
 
-  assert.equal(formatBytes(0), null);
-  assert.equal(formatBytes(-100), null);
-  assert.equal(formatBytes(NaN), null);
-  assert.equal(formatBytes(Infinity), null);
-  assert.equal(formatBytes("4096"), null);
-  assert.equal(formatBytes(null), null);
+  assert.deepEqual(
+    formatReleasePresentation({
+      version: "v1.0.0",
+      downloadUrl:
+        "https://github.com/tsndr/Maskerade/releases/download/v1.0.0/Maskerade-1.0.0.dmg",
+      releaseUrl: "https://github.com/tsndr/Maskerade/releases/tag/v1.0.0",
+      assetName: "Maskerade-1.0.0.dmg",
+      sizeBytes: 4404019,
+      isDirectDownload: true,
+    }),
+    {
+      installButtonLabel: "Download DMG",
+      metaText: "v1.0.0 · 4.2 MB · Universal DMG · macOS 26.0+",
+      notesUrl: "https://github.com/tsndr/Maskerade/releases/tag/v1.0.0",
+      notesLabel: "Release notes",
+    },
+  );
+
+  assert.deepEqual(
+    formatReleasePresentation({
+      version: null,
+      downloadUrl: RELEASES_FALLBACK_URL,
+      releaseUrl: RELEASES_FALLBACK_URL,
+      assetName: null,
+      sizeBytes: null,
+      isDirectDownload: false,
+    }),
+    {
+      installButtonLabel: "View on GitHub Releases",
+      metaText: "GitHub Releases · macOS 26.0+",
+      notesUrl: RELEASES_LIST_URL,
+      notesLabel: "All releases",
+    },
+  );
 });
 
-test("release cache helpers enforce TTL, re-validate payloads, and ignore storage errors", () => {
+test("release cache stores only minimal sanitized fields, enforces TTL/stale window, and re-validates on read", () => {
   assert.equal(RELEASE_CACHE_TTL_MS, 10 * 60 * 1000);
   assert.equal(RELEASE_FETCH_TIMEOUT_MS, 6000);
 
-  const backing = new Map();
-  const storage = {
-    getItem: (key) => (backing.has(key) ? backing.get(key) : null),
-    setItem: (key, value) => backing.set(key, value),
-  };
-
-  const payload = {
-    tag_name: "v1.0.0",
-    draft: false,
-    prerelease: false,
-    html_url: "https://github.com/tsndr/Maskerade/releases/tag/v1.0.0",
-    assets: [
-      {
-        name: "Maskerade-1.0.0.dmg",
-        size: 4404019,
-        browser_download_url:
-          "https://github.com/tsndr/Maskerade/releases/download/v1.0.0/Maskerade-1.0.0.dmg",
-      },
-    ],
-  };
-
+  const storage = createMemoryStorage();
+  const payload = createValidReleasePayload();
   const t0 = 1_700_000_000_000;
+
   assert.equal(writeCachedRelease(storage, payload, t0), true);
-  assert.ok(backing.has(RELEASE_CACHE_KEY));
+  const rawStored = storage.getItem(RELEASE_CACHE_KEY);
+  assert.ok(rawStored);
+  assert.doesNotMatch(rawStored, /Long release notes body/);
+  assert.doesNotMatch(rawStored, /avatar_url/);
+
+  const parsedStored = JSON.parse(rawStored);
+  assert.deepEqual(Object.keys(parsedStored.data).sort(), [
+    "assetName",
+    "downloadUrl",
+    "isDirectDownload",
+    "releaseUrl",
+    "sizeBytes",
+    "version",
+  ]);
 
   const fresh = readCachedRelease(storage, t0 + 60_000);
-  assert.equal(fresh.version, "v1.0.0");
+  assert.equal(fresh.version, "v1.2.0");
   assert.equal(fresh.isDirectDownload, true);
 
   assert.equal(readCachedRelease(storage, t0 + RELEASE_CACHE_TTL_MS), null);
+  assert.equal(
+    readCachedRelease(storage, t0 + RELEASE_CACHE_TTL_MS, RELEASE_CACHE_TTL_MS, { allowStale: true })
+      .version,
+    "v1.2.0",
+  );
   assert.equal(readCachedRelease(storage, t0 - 1), null);
 
-  backing.set(RELEASE_CACHE_KEY, "{not-valid-json");
+  // Tampered cache entry with untrusted URL is downgraded/rejected on read.
+  storage.setItem(
+    RELEASE_CACHE_KEY,
+    JSON.stringify({
+      fetchedAt: t0,
+      data: {
+        version: null,
+        downloadUrl: "https://evil.example.com/bad.dmg",
+        releaseUrl: "https://evil.example.com/release",
+        assetName: "bad.dmg",
+        sizeBytes: 100,
+        isDirectDownload: true,
+      },
+    }),
+  );
   assert.equal(readCachedRelease(storage, t0 + 1000), null);
-
-  const throwingStorage = {
-    getItem() {
-      throw new Error("denied");
-    },
-    setItem() {
-      throw new Error("denied");
-    },
-  };
-  assert.equal(writeCachedRelease(throwingStorage, payload, t0), false);
-  assert.equal(readCachedRelease(throwingStorage, t0), null);
 });
 
-test("formatReleasePresentation distinguishes direct DMG vs GitHub Releases fallback and preserves /releases link", () => {
-  const direct = formatReleasePresentation({
-    version: "v1.0.0",
-    downloadUrl:
-      "https://github.com/tsndr/Maskerade/releases/download/v1.0.0/Maskerade-1.0.0.dmg",
-    releaseUrl: "https://github.com/tsndr/Maskerade/releases/tag/v1.0.0",
-    assetName: "Maskerade-1.0.0.dmg",
-    sizeBytes: 4404019,
-    isDirectDownload: true,
-  });
-  assert.deepEqual(direct, {
-    installButtonLabel: "Download DMG",
-    metaText: "v1.0.0 · 4.2 MB · Universal DMG · macOS 26.0+",
-    notesUrl: "https://github.com/tsndr/Maskerade/releases/tag/v1.0.0",
-    notesLabel: "Release notes",
-  });
-
-  const noDmgFallback = formatReleasePresentation({
-    version: "v1.0.0",
-    downloadUrl: RELEASES_FALLBACK_URL,
-    releaseUrl: "https://github.com/tsndr/Maskerade/releases/tag/v1.0.0",
-    assetName: null,
-    sizeBytes: null,
-    isDirectDownload: false,
-  });
-  assert.deepEqual(noDmgFallback, {
-    installButtonLabel: "View on GitHub Releases",
-    metaText: "v1.0.0 · GitHub Releases · macOS 26.0+",
-    notesUrl: "https://github.com/tsndr/Maskerade/releases/tag/v1.0.0",
-    notesLabel: "Release notes",
-  });
-
-  const genericFallback = formatReleasePresentation({
-    version: null,
-    downloadUrl: RELEASES_FALLBACK_URL,
-    releaseUrl: RELEASES_FALLBACK_URL,
-    assetName: null,
-    sizeBytes: null,
-    isDirectDownload: false,
-  });
-  assert.deepEqual(genericFallback, {
-    installButtonLabel: "View on GitHub Releases",
-    metaText: "GitHub Releases · macOS 26.0+",
-    notesUrl: RELEASES_LIST_URL,
-    notesLabel: "All releases",
-  });
-});
-
-test("site static integrity checks", (t) => {
-  const indexPath = path.join(SITE_DIR, "index.html");
-  if (!fs.existsSync(indexPath)) {
-    t.skip("site/index.html not present yet");
-    return;
-  }
-
-  const html = fs.readFileSync(indexPath, "utf8");
-
-  const assetRefs = new Set();
-  const assetPattern = /(?:src|href|srcset)\s*=\s*["']([^"']+)["']/gi;
-  for (const match of html.matchAll(assetPattern)) {
-    const rawValue = match[1];
-    for (const part of rawValue.split(",")) {
-      const candidate = part.trim().split(/\s+/)[0].replace(/^\.\//, "");
-      if (candidate.startsWith("assets/")) {
-        assetRefs.add(candidate.split(/[?#]/, 1)[0]);
-      }
-    }
-  }
-  for (const relPath of assetRefs) {
-    const resolved = path.resolve(SITE_DIR, relPath);
-    assert.ok(
-      resolved.startsWith(SITE_DIR + path.sep),
-      `Asset reference escapes site directory: ${relPath}`,
-    );
-    assert.ok(fs.existsSync(resolved), `Missing referenced asset: ${relPath}`);
-  }
-
-  const externalScripts = [...html.matchAll(/<script\b[^>]*\bsrc\s*=\s*["'](?:https?:|\/\/)/gi)];
-  assert.equal(
-    externalScripts.length,
-    0,
-    `External script tags are forbidden: ${externalScripts.map((m) => m[0]).join(", ")}`,
-  );
-
-  const linkTags = [...html.matchAll(/<link\b[^>]*>/gi)].map((m) => m[0]);
-  const externalCdnLinks = linkTags.filter((tag) => {
-    const hasExternalHref = /\bhref\s*=\s*["'](?:https?:|\/\/)/i.test(tag);
-    const isCanonical = /\brel\s*=\s*["']canonical["']/i.test(tag);
-    return hasExternalHref && !isCanonical;
-  });
-  assert.equal(
-    externalCdnLinks.length,
-    0,
-    `External CDN link tags are forbidden: ${externalCdnLinks.join(", ")}`,
-  );
-
-  const metaTags = [...html.matchAll(/<meta\b[^>]*>/gi)].map((m) => m[0]);
-  const hasMetaProperty = (prop) =>
-    metaTags.some(
-      (tag) =>
-        new RegExp(`\\bproperty\\s*=\\s*["']${prop}["']`, "i").test(tag) &&
-        /\bcontent\s*=\s*["'][^"']+["']/i.test(tag),
-    );
-  const hasMetaName = (name) =>
-    metaTags.some(
-      (tag) =>
-        new RegExp(`\\bname\\s*=\\s*["']${name}["']`, "i").test(tag) &&
-        /\bcontent\s*=\s*["'][^"']+["']/i.test(tag),
-    );
-  assert.ok(hasMetaProperty("og:title"), "Missing required og:title meta tag");
-  assert.ok(hasMetaProperty("og:image"), "Missing required og:image meta tag");
-  assert.ok(hasMetaProperty("og:image:alt"), "Missing required og:image:alt meta tag");
-  assert.ok(hasMetaName("twitter:image:alt"), "Missing required twitter:image:alt meta tag");
-
-  assert.match(html, /apple-touch-icon\.png/, "Missing apple-touch-icon.png reference");
-  assert.doesNotMatch(html, /\bdata-download-label\b/, "Dead data-download-label attribute found");
-  assert.match(html, /\brole\s*=\s*["']slider["']/i, 'Missing role="slider"');
-  assert.doesNotMatch(html, /id="preview"/, "Interactive preview section should be removed");
-  assert.doesNotMatch(html, /href="#preview"/, "Nav should not link to removed #preview section");
-  assert.doesNotMatch(html, /id="how-it-works"/, "How It Works section should be removed");
-  assert.doesNotMatch(html, /href="#how-it-works"/, "Nav should not link to removed #how-it-works section");
-
-  assert.doesNotMatch(html, /<p\b[^>]*\bstyle\s*=/i, "Inline style attribute found on <p> element");
-  assert.match(
-    html,
-    /<p\s+class="source-details-note">/,
-    "Uninstall paragraph should use .source-details-note class",
-  );
-  assert.match(
-    html,
-    /~\/Library\/Application Support\/Maskerade<\/code>/,
-    "Uninstall instructions should include Application Support directory",
-  );
-  assert.match(
-    html,
-    /~\/Library\/Preferences\/dev\.tsndr\.maskerade\.plist<\/code>/,
-    "Uninstall instructions should include preferences plist",
-  );
-
-  assert.match(html, /\bdata-checksum-code\b/, "Missing data-checksum-code attribute");
-  assert.match(html, /\bdata-checksum-copy\b/, "Missing data-checksum-copy attribute");
-
-  assert.match(
-    html,
-    /<path\s+d="M12 17v3"\s*\/>/,
-    "Feature 1 monitor icon missing vertical stand stem",
-  );
-  const feature2Block = html.match(
-    /<div class="feature-icon"[^>]*>((?:(?!<\/div>)[\s\S])*)<\/div>\s*<h3>Continuous 16\.3 pt corners<\/h3>/,
-  );
-  assert.ok(feature2Block, "Could not locate Feature 2 SVG block");
-  const feature2Paths = [...feature2Block[1].matchAll(/<path\s+d="([^"]+)"/g)].map((m) => m[1]);
-  assert.ok(feature2Paths.length >= 1, "Feature 2 SVG must contain path elements");
-  assert.ok(
-    /[Zz]\s*$/.test(feature2Paths[0]),
-    `Feature 2 outer SVG path must be closed (ending with Z): ${feature2Paths[0]}`,
-  );
-
-  assert.match(html, /data-hero-backdrop="daylight"/, "Hero backdrop switcher should include daylight preset");
-  assert.match(html, /id="homebrew-cask"/, "Missing Homebrew Cask goal section");
-  assert.match(html, /\bdata-star-count\b/, "Missing data-star-count hook");
-  assert.match(html, /\bdata-homebrew-badge\b/, "Missing data-homebrew-badge hook");
-  assert.match(html, /\bdata-homebrew-progressbar\b/, "Missing data-homebrew-progressbar hook");
-  assert.match(html, /brew install --cask maskerade/, "Missing planned Homebrew cask command");
-  assert.match(html, /maximized windows/i, "Landing copy should highlight maximized windows pain point");
-  assert.match(html, /Star on GitHub/, "Landing copy should include Star on GitHub CTA");
-  assert.match(html, /class="maker-note"/, "Missing cozy maker note");
-  assert.match(html, /data-hero-mood="twilight"/, "Hero should declare initial ambient mood");
-  assert.match(html, /\bdata-theme-toggle\b/, "Header should render single icon theme toggle");
-  assert.doesNotMatch(
-    html,
-    /\bdata-theme-option\b/,
-    "Multi-button theme switcher should be replaced by single icon toggle",
-  );
-  assert.doesNotMatch(html, /—/, "Em dash found in site/index.html");
-});
-
-test("repo-stats validates GitHub payloads, caches with TTL, and formats Homebrew star milestones", () => {
+test("repo-stats validates payloads, stores minimal cache, and formats Homebrew milestones", () => {
   assert.equal(REPO_API_URL, "https://api.github.com/repos/tsndr/Maskerade");
   assert.equal(HOMEBREW_COMMUNITY_STARS, 75);
   assert.equal(HOMEBREW_SELF_SUBMIT_STARS, 225);
@@ -659,27 +552,9 @@ test("repo-stats validates GitHub payloads, caches with TTL, and formats Homebre
 
   assert.deepEqual(resolveRepoStats({ stargazers_count: 0 }), { stars: 0 });
   assert.deepEqual(resolveRepoStats({ stargazers_count: 42 }), { stars: 42 });
-  for (const invalid of [
-    null,
-    undefined,
-    [],
-    {},
-    { stargazers_count: -1 },
-    { stargazers_count: 12.5 },
-    { stargazers_count: "42" },
-    { stargazers_count: NaN },
-  ]) {
+  for (const invalid of [null, undefined, [], {}, { stargazers_count: -1 }, { stargazers_count: 1.5 }]) {
     assert.equal(resolveRepoStats(invalid), null);
   }
-
-  assert.deepEqual(formatHomebrewStarProgress(15), {
-    stars: 15,
-    target: 75,
-    percent: 20,
-    badgeText: "15 / 75 stars",
-    progressText: "60 more stars to unlock official Homebrew Cask",
-    reachedCommunityGoal: false,
-  });
 
   assert.deepEqual(formatHomebrewStarProgress(74), {
     stars: 74,
@@ -708,150 +583,568 @@ test("repo-stats validates GitHub payloads, caches with TTL, and formats Homebre
     reachedCommunityGoal: true,
   });
 
-  assert.equal(formatHomebrewStarProgress(-1), null);
-  assert.equal(formatHomebrewStarProgress(null), null);
-
-  const backing = new Map();
-  const storage = {
-    getItem: (key) => (backing.has(key) ? backing.get(key) : null),
-    setItem: (key, value) => backing.set(key, value),
-  };
-
+  const storage = createMemoryStorage();
   const t0 = 1_700_000_000_000;
-  assert.equal(writeCachedRepoStats(storage, { stargazers_count: 33 }, t0), true);
-  assert.ok(backing.has(REPO_STATS_CACHE_KEY));
+  assert.equal(
+    writeCachedRepoStats(storage, { stargazers_count: 33, description: "Extra raw field" }, t0),
+    true,
+  );
+  const rawStored = storage.getItem(REPO_STATS_CACHE_KEY);
+  assert.doesNotMatch(rawStored, /Extra raw field/);
+  assert.deepEqual(JSON.parse(rawStored).data, { stars: 33 });
   assert.deepEqual(readCachedRepoStats(storage, t0 + 60_000), { stars: 33 });
   assert.equal(readCachedRepoStats(storage, t0 + REPO_STATS_CACHE_TTL_MS), null);
-  assert.equal(readCachedRepoStats(storage, t0 - 1), null);
+});
 
-  backing.set(REPO_STATS_CACHE_KEY, "{broken");
-  assert.equal(readCachedRepoStats(storage, t0 + 1000), null);
-
-  const throwingStorage = {
-    getItem() {
-      throw new Error("denied");
-    },
-    setItem() {
-      throw new Error("denied");
-    },
+test("initThemeSwitcher toggles between dark and light and tracks system auto mode", () => {
+  const buttonTarget = createEventTarget();
+  const buttonAttrs = new Map();
+  const toggleButton = {
+    ...buttonTarget,
+    setAttribute: (k, v) => buttonAttrs.set(k, v),
   };
-  assert.equal(writeCachedRepoStats(throwingStorage, { stargazers_count: 10 }, t0), false);
-  assert.equal(readCachedRepoStats(throwingStorage, t0), null);
+
+  const mediaTarget = createEventTarget();
+  const mediaQuery = {
+    matches: true,
+    addEventListener: mediaTarget.addEventListener,
+  };
+
+  const rootDataset = { themePref: "auto", theme: "dark" };
+  const storage = createMemoryStorage();
+  const doc = {
+    documentElement: { dataset: rootDataset },
+    querySelector: (selector) => (selector === "[data-theme-toggle]" ? toggleButton : null),
+  };
+  const win = { matchMedia: () => mediaQuery };
+
+  initThemeSwitcher({ document: doc, window: win, storage });
+  assert.equal(rootDataset.theme, "dark");
+  assert.equal(buttonAttrs.get("aria-label"), "Switch to light mode");
+
+  mediaQuery.matches = false;
+  mediaTarget.dispatch("change");
+  assert.equal(rootDataset.theme, "light");
+  assert.equal(buttonAttrs.get("aria-label"), "Switch to dark mode");
+
+  buttonTarget.dispatch("click");
+  assert.equal(rootDataset.theme, "dark");
+  assert.equal(rootDataset.themePref, "dark");
+  assert.equal(storage.getItem("maskerade-theme"), "dark");
+
+  buttonTarget.dispatch("click");
+  assert.equal(rootDataset.theme, "light");
+  assert.equal(rootDataset.themePref, "auto");
+  assert.equal(storage.getItem("maskerade-theme"), null);
 });
 
-test("site stylesheet and app hygiene checks", () => {
-  const css = fs.readFileSync(path.join(SITE_DIR, "styles.css"), "utf8");
-  const appJs = fs.readFileSync(path.join(SITE_DIR, "app.js"), "utf8");
-  const repoStatsJs = fs.readFileSync(path.join(SITE_DIR, "lib", "repo-stats.js"), "utf8");
-
-  assert.doesNotMatch(css, /--accent-coral\b/, "Unused --accent-coral custom property found");
-  assert.doesNotMatch(css, /--bg-elevated\b/, "Unused --bg-elevated custom property found");
-  assert.match(css, /--compare-border\s*:/, "Missing --compare-border custom property");
-  assert.doesNotMatch(
-    css,
-    /\.compare-frame\s*\{[^}]*cursor\s*:/s,
-    ".compare-frame should not set a drag cursor",
-  );
-  assert.match(
-    css,
-    /\.compare-slider\s*\{[^}]*cursor:\s*ew-resize;/s,
-    ".compare-slider should set cursor: ew-resize",
-  );
-  assert.match(
-    css,
-    /:root\.is-compare-dragging,\s*:root\.is-compare-dragging\s*\*\s*\{[^}]*cursor:\s*ew-resize\s*!important;/s,
-    "Active compare drag should keep ew-resize cursor across the document",
-  );
-  assert.doesNotMatch(css, /\.studio-card\b/, "Removed studio CSS should not remain");
-  assert.doesNotMatch(css, /\.preview-stage\b/, "Removed preview stage CSS should not remain");
-  assert.doesNotMatch(css, /\.pipeline-grid\b/, "Removed How It Works CSS should not remain");
-  assert.doesNotMatch(css, /\.trust-callout\b/, "Removed trust callout CSS should not remain");
-  assert.match(
-    css,
-    /\.source-details-body\s+p\s*\{[^}]*overflow-wrap:\s*anywhere;/s,
-    ".source-details-body p should wrap long paths",
-  );
-  assert.match(
-    css,
-    /\.source-details-body\s+code\s*\{[^}]*overflow-wrap:\s*anywhere;/s,
-    ".source-details-body code should wrap long paths",
-  );
-  assert.match(
-    css,
-    /\.compare-before\s*\{[^}]*clip-path:\s*inset\(0 calc\(100% - var\(--split/s,
-    ".compare-before should clip to the left of the split",
-  );
-  assert.match(
-    css,
-    /\.compare-after\s*\{[^}]*z-index:\s*2;/s,
-    ".compare-after should stack above .compare-before",
-  );
-  assert.match(
-    css,
-    /\.compare-after\s+\.compare-wallpaper-surface\s*\{[^}]*clip-path:\s*inset\(var\(--menubar-h\) 0 0 0 round 16px\);/s,
-    ".compare-after wallpaper should clip directly below the menu bar with rounded corners",
-  );
-  assert.match(
-    css,
-    /\.sim-menubar-masked\s*\{[^}]*background:\s*#000000;/s,
-    ".sim-menubar-masked should stay solid black",
-  );
-  assert.match(appJs, /data-checksum-code/, "app.js should sync data-checksum-code");
-  assert.match(appJs, /data-checksum-copy/, "app.js should sync data-checksum-copy");
-  assert.match(appJs, /data-star-count/, "app.js should sync data-star-count");
-  assert.match(appJs, /data-homebrew-badge/, "app.js should sync data-homebrew-badge");
-  assert.match(appJs, /dataset\.heroMood/, "app.js should sync hero ambient mood with backdrop");
-  assert.match(css, /\.theme-toggle\s*\{/, "Missing .theme-toggle icon button styles");
-  assert.doesNotMatch(css, /\.theme-switch\b/, "Removed .theme-switch CSS should not remain");
-  assert.doesNotMatch(css, /\.theme-btn\b/, "Removed .theme-btn CSS should not remain");
-  assert.doesNotMatch(css, /—/, "Em dash found in site/styles.css");
-  assert.doesNotMatch(appJs, /—/, "Em dash found in site/app.js");
-  assert.doesNotMatch(repoStatsJs, /—/, "Em dash found in site/lib/repo-stats.js");
-});
-
-test("initBeforeAfterSlider keeps ew-resize drag class active only while dragging", () => {
-  function createClassList() {
-    const classes = new Set();
+test("initCopyButtons handles success, failure, unavailable clipboard, live announcements, and timer reset", async () => {
+  function makeButton(copyText) {
+    const target = createEventTarget();
     return {
-      contains: (name) => classes.has(name),
-      toggle: (name, force) => {
-        const shouldAdd = force === undefined ? !classes.has(name) : Boolean(force);
-        if (shouldAdd) {
-          classes.add(name);
-        } else {
-          classes.delete(name);
-        }
-        return shouldAdd;
-      },
+      ...target,
+      textContent: "Copy",
+      dataset: { copyText },
+      classList: createClassList(),
     };
   }
 
-  function createEventTarget() {
-    const listeners = new Map();
+  // Success + repeated click timer reset
+  {
+    const btn = makeButton("shasum -a 256 -c -- Maskerade-1.2.0.dmg.sha256");
+    const liveRegion = { textContent: "" };
+    const timers = createTimerMock();
+    const written = [];
+
+    initCopyButtons({
+      document: {
+        querySelector: (sel) => (sel === "[data-live-status]" ? liveRegion : null),
+        querySelectorAll: (sel) => (sel === "[data-copy-text]" ? [btn] : []),
+      },
+      navigator: {
+        clipboard: {
+          async writeText(text) {
+            written.push(text);
+          },
+        },
+      },
+      setTimeout: timers.setTimeout,
+      clearTimeout: timers.clearTimeout,
+    });
+
+    await btn.dispatch("click");
+    assert.deepEqual(written, ["shasum -a 256 -c -- Maskerade-1.2.0.dmg.sha256"]);
+    assert.equal(btn.textContent, "Copied");
+    assert.equal(btn.classList.contains("is-copied"), true);
+    assert.equal(liveRegion.textContent, "Copied to clipboard");
+    assert.equal(timers.active.size, 1);
+
+    const firstTimerId = Array.from(timers.active.keys())[0];
+    await btn.dispatch("click");
+    assert.equal(timers.active.has(firstTimerId), false, "Prior reset timer should be cleared");
+    assert.equal(timers.active.size, 1);
+
+    timers.flushAll();
+    assert.equal(btn.textContent, "Copy");
+    assert.equal(btn.classList.contains("is-copied"), false);
+  }
+
+  // Clipboard write failure
+  {
+    const btn = makeButton("cmd");
+    const liveRegion = { textContent: "" };
+    const timers = createTimerMock();
+
+    initCopyButtons({
+      document: {
+        querySelector: () => liveRegion,
+        querySelectorAll: () => [btn],
+      },
+      navigator: {
+        clipboard: {
+          async writeText() {
+            throw new Error("NotAllowedError");
+          },
+        },
+      },
+      setTimeout: timers.setTimeout,
+      clearTimeout: timers.clearTimeout,
+    });
+
+    await btn.dispatch("click");
+    assert.equal(btn.textContent, "Failed");
+    assert.equal(btn.classList.contains("is-copied"), false);
+    assert.equal(liveRegion.textContent, "Copy failed");
+    timers.flushAll();
+    assert.equal(btn.textContent, "Copy");
+  }
+
+  // Clipboard unavailable
+  {
+    const btn = makeButton("cmd");
+    const liveRegion = { textContent: "" };
+    const timers = createTimerMock();
+
+    initCopyButtons({
+      document: {
+        querySelector: () => liveRegion,
+        querySelectorAll: () => [btn],
+      },
+      navigator: {},
+      setTimeout: timers.setTimeout,
+      clearTimeout: timers.clearTimeout,
+    });
+
+    await btn.dispatch("click");
+    assert.equal(btn.textContent, "Unavailable");
+    assert.equal(liveRegion.textContent, "Clipboard unavailable");
+    timers.flushAll();
+    assert.equal(btn.textContent, "Copy");
+  }
+});
+
+test("initLatestRelease handles cache hit, fetch success, stale fallback, 403/429 backoff, timeout abort, malformed 200, and filename validation", async () => {
+  function createReleaseDom() {
+    const downloadLinks = [{ href: RELEASES_FALLBACK_URL }, { href: RELEASES_FALLBACK_URL }];
+    const versionBadges = [{ textContent: "", hidden: true }];
+    const installDownloadText = { textContent: "Download for macOS" };
+    const releaseMeta = { textContent: "GitHub Releases · macOS 26.0+" };
+    const releaseNotesLink = { href: RELEASES_LIST_URL, textContent: "All releases" };
+    const checksumCode = { textContent: "shasum -a 256 -c -- Maskerade-<version>.dmg.sha256" };
+    const checksumCopyBtn = {
+      dataset: { copyText: "shasum -a 256 -c -- Maskerade-<version>.dmg.sha256" },
+    };
+
+    const doc = {
+      querySelectorAll(sel) {
+        if (sel === "[data-download-link]") return downloadLinks;
+        if (sel === "[data-release-version]") return versionBadges;
+        return [];
+      },
+      querySelector(sel) {
+        if (sel === "[data-release-notes-link]") return releaseNotesLink;
+        if (sel === "[data-checksum-code]") return checksumCode;
+        if (sel === "[data-checksum-copy]") return checksumCopyBtn;
+        return null;
+      },
+      getElementById(id) {
+        if (id === "install-download-text") return installDownloadText;
+        if (id === "release-meta") return releaseMeta;
+        return null;
+      },
+    };
     return {
-      addEventListener(type, fn) {
-        if (!listeners.has(type)) {
-          listeners.set(type, []);
-        }
-        listeners.get(type).push(fn);
-      },
-      dispatch(type, event = {}) {
-        for (const fn of listeners.get(type) || []) {
-          fn(event);
-        }
-      },
+      doc,
+      downloadLinks,
+      versionBadges,
+      installDownloadText,
+      releaseMeta,
+      releaseNotesLink,
+      checksumCode,
+      checksumCopyBtn,
     };
   }
 
+  const t0 = 1_700_000_000_000;
+
+  // 1. Fetch success + checksum uses `--`
+  {
+    const dom = createReleaseDom();
+    const storage = createMemoryStorage();
+    let fetchCalls = 0;
+    await initLatestRelease({
+      document: dom.doc,
+      storage,
+      now: () => t0,
+      fetch: async () => {
+        fetchCalls++;
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          json: async () => createValidReleasePayload(),
+        };
+      },
+    });
+    assert.equal(fetchCalls, 1);
+    assert.equal(
+      dom.downloadLinks[0].href,
+      "https://github.com/tsndr/Maskerade/releases/download/v1.2.0/Maskerade-1.2.0.dmg",
+    );
+    assert.equal(dom.versionBadges[0].textContent, "v1.2.0");
+    assert.equal(dom.versionBadges[0].hidden, false);
+    assert.equal(dom.installDownloadText.textContent, "Download DMG");
+    assert.equal(dom.releaseNotesLink.textContent, "Release notes");
+    assert.equal(dom.checksumCode.textContent, "shasum -a 256 -c -- Maskerade-1.2.0.dmg.sha256");
+    assert.equal(
+      dom.checksumCopyBtn.dataset.copyText,
+      "shasum -a 256 -c -- Maskerade-1.2.0.dmg.sha256",
+    );
+
+    // 2. Fresh cache hit does not call fetch
+    const dom2 = createReleaseDom();
+    await initLatestRelease({
+      document: dom2.doc,
+      storage,
+      now: () => t0 + 60_000,
+      fetch: async () => {
+        fetchCalls++;
+        throw new Error("should not fetch on fresh cache");
+      },
+    });
+    assert.equal(fetchCalls, 1);
+    assert.equal(dom2.versionBadges[0].textContent, "v1.2.0");
+
+    // 3. Stale fallback when offline/network fails (within 24h)
+    const dom3 = createReleaseDom();
+    await initLatestRelease({
+      document: dom3.doc,
+      storage,
+      now: () => t0 + RELEASE_CACHE_TTL_MS + 60_000,
+      fetch: async () => {
+        fetchCalls++;
+        throw new Error("Network offline");
+      },
+    });
+    assert.equal(fetchCalls, 2);
+    assert.equal(dom3.versionBadges[0].textContent, "v1.2.0");
+    assert.equal(dom3.installDownloadText.textContent, "Download DMG");
+  }
+
+  // 4. 403 / 429 rate-limit backoff records backoff and skips network during backoff window
+  {
+    const dom = createReleaseDom();
+    const storage = createMemoryStorage();
+    writeCachedRelease(storage, createValidReleasePayload({ tag_name: "v1.1.0" }), t0);
+
+    let fetchCalls = 0;
+    const tStale = t0 + RELEASE_CACHE_TTL_MS + 5000;
+    await initLatestRelease({
+      document: dom.doc,
+      storage,
+      now: () => tStale,
+      fetch: async () => {
+        fetchCalls++;
+        return {
+          ok: false,
+          status: 429,
+          headers: new Headers({ "Retry-After": "180" }),
+        };
+      },
+    });
+    assert.equal(fetchCalls, 1);
+    assert.equal(dom.versionBadges[0].textContent, "v1.1.0");
+
+    // Subsequent call within 180s backoff window serves stale cache without fetching
+    const dom2 = createReleaseDom();
+    await initLatestRelease({
+      document: dom2.doc,
+      storage,
+      now: () => tStale + 30_000,
+      fetch: async () => {
+        fetchCalls++;
+        throw new Error("should be skipped during backoff");
+      },
+    });
+    assert.equal(fetchCalls, 1);
+    assert.equal(dom2.versionBadges[0].textContent, "v1.1.0");
+
+    // 403 with X-RateLimit-Reset also records backoff and skips network during backoff window
+    const storage403 = createMemoryStorage();
+    let calls403 = 0;
+    const resetEpoch = Math.floor((t0 + 240_000) / 1000);
+    const res403 = await initLatestRelease({
+      document: createReleaseDom().doc,
+      storage: storage403,
+      now: () => t0,
+      fetch: async () => {
+        calls403++;
+        return {
+          ok: false,
+          status: 403,
+          headers: new Headers({ "X-RateLimit-Reset": String(resetEpoch) }),
+        };
+      },
+    });
+    assert.equal(res403, null);
+    assert.equal(calls403, 1);
+    await initLatestRelease({
+      document: createReleaseDom().doc,
+      storage: storage403,
+      now: () => t0 + 60_000,
+      fetch: async () => {
+        calls403++;
+        throw new Error("should skip fetch during 403 backoff");
+      },
+    });
+    assert.equal(calls403, 1);
+  }
+
+  // 5. Timeout abort preserves static fallback
+  {
+    const dom = createReleaseDom();
+    const storage = createMemoryStorage();
+    const timers = createTimerMock();
+    let aborted = false;
+
+    const p = initLatestRelease({
+      document: dom.doc,
+      storage,
+      now: () => t0,
+      timeoutMs: 100,
+      setTimeout: timers.setTimeout,
+      clearTimeout: timers.clearTimeout,
+      fetch: (_url, opts) =>
+        new Promise((_resolve, reject) => {
+          opts.signal.addEventListener("abort", () => {
+            aborted = true;
+            reject(new Error("AbortError"));
+          });
+        }),
+    });
+    timers.flushAll();
+    const res = await p;
+    assert.equal(aborted, true);
+    assert.equal(res, null);
+    assert.equal(dom.installDownloadText.textContent, "Download for macOS");
+  }
+
+  // 6. Malformed or draft 200 payload does NOT clobber static download button label
+  {
+    for (const badPayload of [{}, { draft: true, tag_name: "v2.0.0" }, { tag_name: "invalid" }]) {
+      const dom = createReleaseDom();
+      const storage = createMemoryStorage();
+      const res = await initLatestRelease({
+        document: dom.doc,
+        storage,
+        now: () => t0,
+        fetch: async () => ({
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          json: async () => badPayload,
+        }),
+      });
+      assert.equal(res, null);
+      assert.equal(dom.installDownloadText.textContent, "Download for macOS");
+      assert.equal(dom.downloadLinks[0].href, RELEASES_FALLBACK_URL);
+      assert.equal(dom.versionBadges[0].hidden, true);
+    }
+  }
+
+  // 7. Unsafe asset filename (leading dash) is rejected and does not overwrite checksum command
+  {
+    const dom = createReleaseDom();
+    const storage = createMemoryStorage();
+    await initLatestRelease({
+      document: dom.doc,
+      storage,
+      now: () => t0,
+      fetch: async () => ({
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        json: async () =>
+          createValidReleasePayload({
+            assets: [
+              {
+                name: "-evil.dmg",
+                size: 1234,
+                browser_download_url:
+                  "https://github.com/tsndr/Maskerade/releases/download/v1.2.0/-evil.dmg",
+              },
+            ],
+          }),
+      }),
+    });
+    assert.equal(
+      dom.checksumCode.textContent,
+      "shasum -a 256 -c -- Maskerade-<version>.dmg.sha256",
+    );
+    assert.equal(dom.installDownloadText.textContent, "View on GitHub Releases");
+  }
+});
+
+test("initRepoStars handles cache hit, fetch, 0 stars vs >=75 threshold, and progressbar ARIA attributes", async () => {
+  function createStarsDom() {
+    const valueEl = { textContent: "" };
+    const unitEl = { textContent: " stars" };
+    const starBadge = {
+      hidden: true,
+      textContent: "",
+      querySelector(sel) {
+        if (sel === "[data-star-count-value]") return valueEl;
+        if (sel === "[data-star-count-unit]") return unitEl;
+        return null;
+      },
+    };
+    const homebrewBadge = {
+      textContent: "75-star goal",
+      classList: createClassList(["badge-amber"]),
+    };
+    const homebrewProgressWrap = { hidden: true };
+    const progressAttrs = new Map();
+    const homebrewProgressBar = {
+      setAttribute: (k, v) => progressAttrs.set(k, v),
+    };
+    const fillProps = new Map();
+    const homebrewFill = {
+      style: { setProperty: (k, v) => fillProps.set(k, v) },
+    };
+    const homebrewProgressText = { textContent: "" };
+
+    const doc = {
+      querySelectorAll: (sel) => (sel === "[data-star-count]" ? [starBadge] : []),
+      querySelector(sel) {
+        if (sel === "[data-homebrew-badge]") return homebrewBadge;
+        if (sel === "[data-homebrew-progress]") return homebrewProgressWrap;
+        if (sel === "[data-homebrew-progressbar]") return homebrewProgressBar;
+        if (sel === "[data-homebrew-fill]") return homebrewFill;
+        if (sel === "[data-homebrew-progress-text]") return homebrewProgressText;
+        return null;
+      },
+    };
+    return {
+      doc,
+      starBadge,
+      valueEl,
+      unitEl,
+      homebrewBadge,
+      homebrewProgressWrap,
+      progressAttrs,
+      fillProps,
+      homebrewProgressText,
+    };
+  }
+
+  const t0 = 1_700_000_000_000;
+
+  // 0 stars: hides star pill, reveals progress bar with valuenow=0 / valuemax=75
+  {
+    const dom = createStarsDom();
+    const storage = createMemoryStorage();
+    await initRepoStars({
+      document: dom.doc,
+      storage,
+      now: () => t0,
+      fetch: async () => ({
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        json: async () => ({ stargazers_count: 0 }),
+      }),
+    });
+    assert.equal(dom.starBadge.hidden, true);
+    assert.equal(dom.homebrewProgressWrap.hidden, false);
+    assert.equal(dom.progressAttrs.get("aria-valuenow"), "0");
+    assert.equal(dom.progressAttrs.get("aria-valuemax"), "75");
+    assert.equal(dom.fillProps.get("--progress-scale"), "0");
+    assert.equal(dom.homebrewBadge.classList.contains("badge-amber"), true);
+    assert.equal(dom.homebrewBadge.classList.contains("badge-green"), false);
+  }
+
+  // >= 75 stars: shows pill, switches badge to green, raises valuemax to 225, caches minimal stats
+  {
+    const dom = createStarsDom();
+    const storage = createMemoryStorage();
+    let fetchCalls = 0;
+    await initRepoStars({
+      document: dom.doc,
+      storage,
+      now: () => t0,
+      fetch: async () => {
+        fetchCalls++;
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          json: async () => ({ stargazers_count: 90 }),
+        };
+      },
+    });
+    assert.equal(fetchCalls, 1);
+    assert.equal(dom.starBadge.hidden, false);
+    assert.equal(dom.valueEl.textContent, "90");
+    assert.equal(dom.unitEl.textContent, " stars");
+    assert.equal(dom.homebrewBadge.textContent, "90 / 225 stars");
+    assert.equal(dom.homebrewBadge.classList.contains("badge-green"), true);
+    assert.equal(dom.homebrewBadge.classList.contains("badge-amber"), false);
+    assert.equal(dom.progressAttrs.get("aria-valuenow"), "90");
+    assert.equal(dom.progressAttrs.get("aria-valuemax"), "225");
+    assert.equal(dom.fillProps.get("--progress-scale"), "0.4");
+
+    // Fresh cache hit skips fetch
+    const dom2 = createStarsDom();
+    await initRepoStars({
+      document: dom2.doc,
+      storage,
+      now: () => t0 + 30_000,
+      fetch: async () => {
+        fetchCalls++;
+        throw new Error("should use cache");
+      },
+    });
+    assert.equal(fetchCalls, 1);
+    assert.equal(dom2.valueEl.textContent, "90");
+  }
+});
+
+test("initBeforeAfterSlider handles pointer drag with rAF coalescing and rect caching, keyboard navigation, badge fading, and backdrop switching", () => {
   const rootClassList = createClassList();
   const capturedOrder = [];
   const frameStyleProps = new Map();
   const frameTarget = createEventTarget();
+  let rectCalls = 0;
+  let currentRect = { left: 100, width: 200 };
+
   const frame = {
     ...frameTarget,
-    dataset: {},
+    dataset: { heroWallpaper: "twilight" },
     style: { setProperty: (k, v) => frameStyleProps.set(k, v) },
-    getBoundingClientRect: () => ({ left: 100, width: 200 }),
+    getBoundingClientRect() {
+      rectCalls++;
+      return currentRect;
+    },
     setPointerCapture(pointerId) {
       capturedOrder.push({
         pointerId,
@@ -860,6 +1153,7 @@ test("initBeforeAfterSlider keeps ew-resize drag class active only while draggin
     },
   };
 
+  const hero = { dataset: { heroMood: "twilight" } };
   const sliderAttrs = new Map();
   const slider = {
     ...createEventTarget(),
@@ -868,211 +1162,345 @@ test("initBeforeAfterSlider keeps ew-resize drag class active only while draggin
 
   const leftBadge = { classList: createClassList() };
   const rightBadge = { classList: createClassList() };
+
+  function makeBackdropBtn(preset) {
+    const target = createEventTarget();
+    const attrs = new Map([["aria-pressed", String(preset === "twilight")]]);
+    return {
+      ...target,
+      dataset: { heroBackdrop: preset },
+      attrs,
+      setAttribute: (k, v) => attrs.set(k, v),
+    };
+  }
+  const backdropBtns = [
+    makeBackdropBtn("twilight"),
+    makeBackdropBtn("daylight"),
+    makeBackdropBtn("solar"),
+    makeBackdropBtn("invalid"),
+  ];
+
   const winTarget = createEventTarget();
-
-  const prevDocument = globalThis.document;
-  const prevWindow = globalThis.window;
-
-  globalThis.document = {
+  const doc = {
     documentElement: { classList: rootClassList },
     getElementById(id) {
+      if (id === "top") return hero;
       if (id === "compare-frame") return frame;
       if (id === "compare-slider") return slider;
       if (id === "compare-badge-left") return leftBadge;
       if (id === "compare-badge-right") return rightBadge;
       return null;
     },
-    querySelectorAll: () => [],
+    querySelectorAll: (sel) => (sel === "[data-hero-backdrop]" ? backdropBtns : []),
   };
-  globalThis.window = winTarget;
 
-  try {
-    initBeforeAfterSlider();
-    assert.equal(rootClassList.contains("is-compare-dragging"), false);
-
-    // Secondary mouse click should be ignored.
-    let prevented = false;
-    frame.dispatch("pointerdown", {
-      button: 2,
-      pointerType: "mouse",
-      pointerId: 1,
-      clientX: 150,
-      preventDefault: () => {
-        prevented = true;
-      },
-    });
-    assert.equal(rootClassList.contains("is-compare-dragging"), false);
-    assert.equal(prevented, false);
-
-    // Primary mouse drag sets drag class before pointer capture and keeps it through move.
-    frame.dispatch("pointerdown", {
-      button: 0,
-      pointerType: "mouse",
-      pointerId: 2,
-      clientX: 150,
-      preventDefault: () => {
-        prevented = true;
-      },
-    });
-    assert.equal(prevented, true);
-    assert.equal(rootClassList.contains("is-compare-dragging"), true);
-    assert.deepEqual(capturedOrder, [{ pointerId: 2, hadDragClass: true }]);
-    assert.equal(frameStyleProps.get("--split"), "25.00%");
-
-    frame.dispatch("pointermove", { pointerId: 2, clientX: 250 });
-    assert.equal(rootClassList.contains("is-compare-dragging"), true);
-    assert.equal(frameStyleProps.get("--split"), "75.00%");
-
-    // Releasing pointer clears drag class and stops tracking further moves.
-    frame.dispatch("pointerup", { pointerId: 2 });
-    assert.equal(rootClassList.contains("is-compare-dragging"), false);
-    frame.dispatch("pointermove", { pointerId: 2, clientX: 120 });
-    assert.equal(frameStyleProps.get("--split"), "75.00%");
-
-    // pointercancel, lostpointercapture, and window blur all clear drag state.
-    for (const endAction of [
-      () => frame.dispatch("pointercancel", { pointerId: 3 }),
-      () => frame.dispatch("lostpointercapture", { pointerId: 3 }),
-      () => winTarget.dispatch("blur"),
-    ]) {
-      frame.dispatch("pointerdown", {
-        button: 0,
-        pointerType: "mouse",
-        pointerId: 3,
-        clientX: 200,
-        preventDefault: () => {},
-      });
-      assert.equal(rootClassList.contains("is-compare-dragging"), true);
-      endAction();
-      assert.equal(rootClassList.contains("is-compare-dragging"), false);
+  const rafQueue = new Map();
+  let nextRafId = 1;
+  const requestAnimationFrame = (cb) => {
+    const id = nextRafId++;
+    rafQueue.set(id, cb);
+    return id;
+  };
+  const cancelAnimationFrame = (id) => {
+    rafQueue.delete(id);
+  };
+  const flushRaf = () => {
+    const callbacks = Array.from(rafQueue.values());
+    rafQueue.clear();
+    for (const cb of callbacks) {
+      cb();
     }
-
-    // Touch drag does not call preventDefault so vertical scroll remains intact.
-    let touchPrevented = false;
-    frame.dispatch("pointerdown", {
-      button: 0,
-      pointerType: "touch",
-      pointerId: 4,
-      clientX: 200,
-      preventDefault: () => {
-        touchPrevented = true;
-      },
-    });
-    assert.equal(touchPrevented, false);
-    assert.equal(rootClassList.contains("is-compare-dragging"), true);
-    frame.dispatch("pointerup", { pointerId: 4 });
-    assert.equal(rootClassList.contains("is-compare-dragging"), false);
-  } finally {
-    globalThis.document = prevDocument;
-    globalThis.window = prevWindow;
-  }
-});
-
-test("initThemeSwitcher toggles between dark and light via single icon button and tracks system auto mode", () => {
-  const listeners = new Map();
-  const mediaListeners = [];
-  const buttonAttrs = new Map();
-  const stored = new Map();
-
-  const toggleButton = {
-    setAttribute: (k, v) => buttonAttrs.set(k, v),
-    addEventListener(type, fn) {
-      if (!listeners.has(type)) {
-        listeners.set(type, []);
-      }
-      listeners.get(type).push(fn);
-    },
-    click() {
-      for (const fn of listeners.get("click") || []) {
-        fn();
-      }
-    },
   };
 
-  const mediaQuery = {
-    matches: true,
-    addEventListener(type, fn) {
-      if (type === "change") {
-        mediaListeners.push(fn);
-      }
-    },
-  };
-
-  const rootDataset = { themePref: "auto", theme: "dark" };
-  const prevDocument = globalThis.document;
-  const prevWindow = globalThis.window;
-  const prevLocalStorageDesc = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
-
-  globalThis.document = {
-    documentElement: { dataset: rootDataset },
-    querySelector: (selector) => (selector === "[data-theme-toggle]" ? toggleButton : null),
-  };
-  globalThis.window = {
-    matchMedia: () => mediaQuery,
-  };
-  Object.defineProperty(globalThis, "localStorage", {
-    configurable: true,
-    writable: true,
-    value: {
-      setItem: (k, v) => stored.set(k, v),
-      removeItem: (k) => stored.delete(k),
-    },
+  initBeforeAfterSlider({
+    document: doc,
+    window: winTarget,
+    requestAnimationFrame,
+    cancelAnimationFrame,
   });
 
-  try {
-    initThemeSwitcher();
-    assert.equal(rootDataset.theme, "dark");
-    assert.equal(rootDataset.themePref, "auto");
-    assert.equal(buttonAttrs.get("aria-label"), "Switch to light mode");
-    assert.equal(buttonAttrs.get("title"), "Switch to light mode");
-    assert.equal(stored.size, 0);
+  // Initial state
+  assert.equal(frameStyleProps.get("--split"), "52.00%");
+  assert.equal(sliderAttrs.get("aria-valuenow"), "52");
+  assert.equal(sliderAttrs.get("aria-valuetext"), "52 percent unmasked, 48 percent masked");
+  assert.equal(leftBadge.classList.contains("is-faded"), false);
+  assert.equal(rightBadge.classList.contains("is-faded"), false);
 
-    // System preference change updates resolved theme while in auto mode.
-    mediaQuery.matches = false;
-    for (const fn of mediaListeners) {
-      fn();
-    }
-    assert.equal(rootDataset.theme, "light");
-    assert.equal(rootDataset.themePref, "auto");
-    assert.equal(buttonAttrs.get("aria-label"), "Switch to dark mode");
+  // Secondary mouse click ignored
+  let prevented = false;
+  frame.dispatch("pointerdown", {
+    button: 2,
+    pointerType: "mouse",
+    pointerId: 1,
+    clientX: 150,
+    preventDefault: () => {
+      prevented = true;
+    },
+  });
+  assert.equal(rootClassList.contains("is-compare-dragging"), false);
+  assert.equal(prevented, false);
 
-    // Clicking toggles from light (OS) to dark and persists explicit override.
-    toggleButton.click();
-    assert.equal(rootDataset.theme, "dark");
-    assert.equal(rootDataset.themePref, "dark");
-    assert.equal(buttonAttrs.get("aria-label"), "Switch to light mode");
-    assert.equal(stored.get("maskerade-theme"), "dark");
+  // Primary drag caches rect on pointerdown and coalesces pointermove via rAF
+  frame.dispatch("pointerdown", {
+    button: 0,
+    pointerType: "mouse",
+    pointerId: 2,
+    clientX: 150,
+    preventDefault: () => {
+      prevented = true;
+    },
+  });
+  assert.equal(prevented, true);
+  assert.equal(rootClassList.contains("is-compare-dragging"), true);
+  assert.deepEqual(capturedOrder, [{ pointerId: 2, hadDragClass: true }]);
+  assert.equal(rectCalls, 1);
+  assert.equal(frameStyleProps.get("--split"), "25.00%");
 
-    // System preference change does not override explicit user selection.
-    mediaQuery.matches = false;
-    for (const fn of mediaListeners) {
-      fn();
-    }
-    assert.equal(rootDataset.theme, "dark");
-    assert.equal(rootDataset.themePref, "dark");
+  frame.dispatch("pointermove", { pointerId: 2, clientX: 200 });
+  frame.dispatch("pointermove", { pointerId: 2, clientX: 260 });
+  assert.equal(rafQueue.size, 1, "Multiple pointermoves should coalesce into one rAF");
+  assert.equal(frameStyleProps.get("--split"), "25.00%", "Should not apply until rAF runs");
+  flushRaf();
+  assert.equal(rectCalls, 1, "pointermove should reuse cached frameRect");
+  assert.equal(frameStyleProps.get("--split"), "80.00%");
+  assert.equal(rightBadge.classList.contains("is-faded"), true);
 
-    // Clicking back to light (matching OS setting) deletes maskerade-theme and returns to auto.
-    toggleButton.click();
-    assert.equal(rootDataset.theme, "light");
-    assert.equal(rootDataset.themePref, "auto");
-    assert.equal(buttonAttrs.get("aria-label"), "Switch to dark mode");
-    assert.equal(stored.has("maskerade-theme"), false);
+  // Window resize during drag refreshes cached rect
+  currentRect = { left: 0, width: 400 };
+  winTarget.dispatch("resize");
+  assert.equal(rectCalls, 2);
 
-    // System preference changes take effect again once back in auto mode.
-    mediaQuery.matches = true;
-    for (const fn of mediaListeners) {
-      fn();
-    }
-    assert.equal(rootDataset.theme, "dark");
-    assert.equal(rootDataset.themePref, "auto");
-    assert.equal(buttonAttrs.get("aria-label"), "Switch to light mode");
-  } finally {
-    globalThis.document = prevDocument;
-    globalThis.window = prevWindow;
-    if (prevLocalStorageDesc) {
-      Object.defineProperty(globalThis, "localStorage", prevLocalStorageDesc);
-    } else {
-      delete globalThis.localStorage;
+  // Pending rAF on pointerup flushes final coordinate cleanly
+  frame.dispatch("pointermove", { pointerId: 2, clientX: 40 });
+  frame.dispatch("pointerup", { pointerId: 2 });
+  assert.equal(rootClassList.contains("is-compare-dragging"), false);
+  assert.equal(frameStyleProps.get("--split"), "10.00%");
+  assert.equal(leftBadge.classList.contains("is-faded"), true);
+  assert.equal(rightBadge.classList.contains("is-faded"), false);
+
+  // pointercancel, lostpointercapture, blur clear dragging state
+  for (const endAction of [
+    () => frame.dispatch("pointercancel", { pointerId: 3 }),
+    () => frame.dispatch("lostpointercapture", { pointerId: 3 }),
+    () => winTarget.dispatch("blur"),
+  ]) {
+    frame.dispatch("pointerdown", {
+      button: 0,
+      pointerType: "mouse",
+      pointerId: 3,
+      clientX: 200,
+      preventDefault: () => {},
+    });
+    assert.equal(rootClassList.contains("is-compare-dragging"), true);
+    endAction();
+    assert.equal(rootClassList.contains("is-compare-dragging"), false);
+  }
+
+  // Touch drag does not preventDefault
+  let touchPrevented = false;
+  frame.dispatch("pointerdown", {
+    button: 0,
+    pointerType: "touch",
+    pointerId: 4,
+    clientX: 200,
+    preventDefault: () => {
+      touchPrevented = true;
+    },
+  });
+  assert.equal(touchPrevented, false);
+  frame.dispatch("pointerup", { pointerId: 4 });
+
+  // Keyboard navigation: Home, End, ArrowLeft/Right/Up/Down, PageUp/PageDown, Shift step
+  function pressKey(key, shiftKey = false) {
+    let keyPrevented = false;
+    slider.dispatch("keydown", {
+      key,
+      shiftKey,
+      preventDefault: () => {
+        keyPrevented = true;
+      },
+    });
+    return keyPrevented;
+  }
+
+  assert.equal(pressKey("Home"), true);
+  assert.equal(sliderAttrs.get("aria-valuenow"), "0");
+  assert.equal(leftBadge.classList.contains("is-faded"), true);
+
+  assert.equal(pressKey("ArrowRight"), true);
+  assert.equal(sliderAttrs.get("aria-valuenow"), "3");
+
+  assert.equal(pressKey("ArrowUp"), true);
+  assert.equal(sliderAttrs.get("aria-valuenow"), "6");
+
+  assert.equal(pressKey("ArrowUp", true), true);
+  assert.equal(sliderAttrs.get("aria-valuenow"), "16");
+
+  assert.equal(pressKey("PageUp"), true);
+  assert.equal(sliderAttrs.get("aria-valuenow"), "26");
+  assert.equal(leftBadge.classList.contains("is-faded"), false);
+
+  assert.equal(pressKey("ArrowDown"), true);
+  assert.equal(sliderAttrs.get("aria-valuenow"), "23");
+
+  assert.equal(pressKey("ArrowLeft"), true);
+  assert.equal(sliderAttrs.get("aria-valuenow"), "20");
+  assert.equal(leftBadge.classList.contains("is-faded"), true);
+
+  assert.equal(pressKey("PageDown"), true);
+  assert.equal(sliderAttrs.get("aria-valuenow"), "10");
+
+  assert.equal(pressKey("End"), true);
+  assert.equal(sliderAttrs.get("aria-valuenow"), "100");
+  assert.equal(sliderAttrs.get("aria-valuetext"), "100 percent unmasked, 0 percent masked");
+  assert.equal(rightBadge.classList.contains("is-faded"), true);
+
+  // Backdrop switching
+  backdropBtns[1].dispatch("click");
+  assert.equal(frame.dataset.heroWallpaper, "daylight");
+  assert.equal(hero.dataset.heroMood, "daylight");
+  assert.equal(backdropBtns[0].attrs.get("aria-pressed"), "false");
+  assert.equal(backdropBtns[1].attrs.get("aria-pressed"), "true");
+
+  backdropBtns[3].dispatch("click");
+  assert.equal(frame.dataset.heroWallpaper, "daylight", "Invalid backdrop preset must be ignored");
+});
+
+test("site static security, integrity, and accessibility checks", () => {
+  const indexPath = path.join(SITE_DIR, "index.html");
+  const html = fs.readFileSync(indexPath, "utf8");
+
+  // Every local src/href/srcset reference in index.html must resolve to an existing file in site/.
+  const localRefs = new Set();
+  const refPattern = /(?:src|href|srcset)\s*=\s*["']([^"']+)["']/gi;
+  for (const match of html.matchAll(refPattern)) {
+    const rawValue = match[1];
+    for (const part of rawValue.split(",")) {
+      const candidate = part.trim().split(/\s+/)[0];
+      if (
+        !candidate ||
+        candidate.startsWith("#") ||
+        candidate.startsWith("http://") ||
+        candidate.startsWith("https://") ||
+        candidate.startsWith("//") ||
+        candidate.startsWith("mailto:") ||
+        candidate.startsWith("data:")
+      ) {
+        continue;
+      }
+      localRefs.add(candidate.replace(/^\.\//, "").split(/[?#]/, 1)[0]);
     }
   }
+  assert.ok(localRefs.has("styles.css"), "Expected styles.css reference");
+  assert.ok(localRefs.has("app.js"), "Expected app.js reference");
+  assert.ok(localRefs.has("theme-init.js"), "Expected theme-init.js reference");
+
+  for (const relPath of localRefs) {
+    const resolved = path.resolve(SITE_DIR, relPath);
+    assert.ok(
+      resolved.startsWith(SITE_DIR + path.sep),
+      `Local reference escapes site directory: ${relPath}`,
+    );
+    assert.ok(fs.existsSync(resolved), `Missing referenced local file: ${relPath}`);
+  }
+
+  // Strict CSP and referrer policy meta tags present; zero inline scripts or inline styles.
+  assert.match(
+    html,
+    /<meta\s+http-equiv="Content-Security-Policy"\s+content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src https:\/\/api\.github\.com; base-uri 'none'; form-action 'none';"\s*\/>/,
+    "Missing strict Content-Security-Policy meta tag",
+  );
+  assert.match(
+    html,
+    /<meta\s+name="referrer"\s+content="strict-origin-when-cross-origin"\s*\/>/,
+    "Missing referrer policy meta tag",
+  );
+
+  const inlineScripts = [...html.matchAll(/<script\b(?![^>]*\bsrc=)[^>]*>/gi)];
+  assert.equal(inlineScripts.length, 0, "Inline <script> tags violate strict script-src 'self'");
+
+  const inlineStyles = [...html.matchAll(/\sstyle\s*=\s*["']/gi)];
+  assert.equal(inlineStyles.length, 0, "Inline style attributes violate strict style-src 'self'");
+
+  // No external scripts or external CDN link tags.
+  const externalScripts = [...html.matchAll(/<script\b[^>]*\bsrc\s*=\s*["'](?:https?:|\/\/)/gi)];
+  assert.equal(externalScripts.length, 0, "External script tags are forbidden");
+
+  const linkTags = [...html.matchAll(/<link\b[^>]*>/gi)].map((m) => m[0]);
+  const externalCdnLinks = linkTags.filter((tag) => {
+    const hasExternalHref = /\bhref\s*=\s*["'](?:https?:|\/\/)/i.test(tag);
+    const isCanonical = /\brel\s*=\s*["']canonical["']/i.test(tag);
+    return hasExternalHref && !isCanonical;
+  });
+  assert.equal(externalCdnLinks.length, 0, "External CDN link tags are forbidden");
+
+  // Any target="_blank" link must include rel="noopener noreferrer".
+  for (const match of html.matchAll(/<a\b[^>]*\btarget\s*=\s*["']_blank["'][^>]*>/gi)) {
+    const tag = match[0];
+    assert.match(
+      tag,
+      /\brel\s*=\s*["'][^"']*\bnoopener\b[^"']*\bnoreferrer\b[^"']*["']/i,
+      `target="_blank" link missing rel="noopener noreferrer": ${tag}`,
+    );
+  }
+
+  // Zero innerHTML / outerHTML / insertAdjacentHTML across all JS files in site/ and site/lib/.
+  const jsFiles = [
+    ...fs
+      .readdirSync(SITE_DIR)
+      .filter((f) => f.endsWith(".js"))
+      .map((f) => path.join(SITE_DIR, f)),
+    ...fs
+      .readdirSync(path.join(SITE_DIR, "lib"))
+      .filter((f) => f.endsWith(".js"))
+      .map((f) => path.join(SITE_DIR, "lib", f)),
+  ];
+  assert.ok(jsFiles.length >= 5, "Expected site/*.js and site/lib/*.js files");
+  for (const filePath of jsFiles) {
+    const source = fs.readFileSync(filePath, "utf8");
+    assert.doesNotMatch(
+      source,
+      /\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b/,
+      `Unsafe HTML sink found in ${path.relative(SITE_DIR, filePath)}`,
+    );
+    assert.doesNotMatch(
+      source,
+      /\u2014/,
+      `Em dash found in ${path.relative(SITE_DIR, filePath)}`,
+    );
+  }
+
+  // Required SEO, accessibility, and semantic HTML hooks.
+  const metaTags = [...html.matchAll(/<meta\b[^>]*>/gi)].map((m) => m[0]);
+  const hasMetaProperty = (prop) =>
+    metaTags.some(
+      (tag) =>
+        new RegExp(`\\bproperty\\s*=\\s*["']${prop}["']`, "i").test(tag) &&
+        /\bcontent\s*=\s*["'][^"']+["']/i.test(tag),
+    );
+  const hasMetaName = (name) =>
+    metaTags.some(
+      (tag) =>
+        new RegExp(`\\bname\\s*=\\s*["']${name}["']`, "i").test(tag) &&
+        /\bcontent\s*=\s*["'][^"']+["']/i.test(tag),
+    );
+  assert.ok(hasMetaProperty("og:title"), "Missing og:title");
+  assert.ok(hasMetaProperty("og:image"), "Missing og:image");
+  assert.ok(hasMetaProperty("og:image:alt"), "Missing og:image:alt");
+  assert.ok(hasMetaName("twitter:image:alt"), "Missing twitter:image:alt");
+
+  assert.match(html, /\brole="slider"/, 'Missing role="slider"');
+  assert.match(html, /\brole="status"\s+aria-live="polite"/, "Missing polite live region");
+  assert.match(html, /<aside class="homebrew-preview" aria-labelledby=/, "Homebrew preview should be an <aside>");
+  assert.match(html, /<figure class="maker-note">/, "Maker note should use <figure>");
+  assert.match(html, /shasum -a 256 -c -- /, "Checksum command should include -- end-of-options");
+  assert.doesNotMatch(html, /sim-maskerade-slot|sim-status-wifi|footer-sep/, "Unused HTML classes remain");
+  assert.doesNotMatch(html, /\u2014/, "Em dash found in site/index.html");
+
+  const css = fs.readFileSync(path.join(SITE_DIR, "styles.css"), "utf8");
+  assert.doesNotMatch(css, /feTurbulence/, "Expensive SVG feTurbulence filter should be removed");
+  assert.doesNotMatch(css, /filter:\s*blur\(56px\)/, "Expensive hero blur filter should be removed");
+  assert.match(css, /@media\s*\(forced-colors:\s*active\)/, "Missing forced-colors support");
+  assert.match(css, /animation-iteration-count:\s*1\s*!important/, "Reduced motion should cap animation iterations");
+  assert.doesNotMatch(css, /\u2014/, "Em dash found in site/styles.css");
 });

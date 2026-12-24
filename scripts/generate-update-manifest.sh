@@ -7,6 +7,9 @@ SHA256=""
 MIN_OS="26.0"
 PUBLISHED_AT=""
 OUTPUT_PATH=""
+TMP_FILE=""
+
+trap 'rm -f "${TMP_FILE:-}"' EXIT
 
 usage() {
   cat <<'EOF'
@@ -121,6 +124,21 @@ if ! (LC_ALL=C; [[ "$PUBLISHED_AT" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]
   die "invalid published-at '${PUBLISHED_AT}' (expected YYYY-MM-DDTHH:MM:SSZ)"
 fi
 
+if command -v ruby >/dev/null 2>&1; then
+  if ! ruby -rtime -e '
+    ts = ARGV[0]
+    t = Time.iso8601(ts)
+    exit(t.utc.strftime("%Y-%m-%dT%H:%M:%SZ") == ts ? 0 : 1)
+  ' "$PUBLISHED_AT" 2>/dev/null; then
+    die "invalid published-at calendar timestamp '${PUBLISHED_AT}'"
+  fi
+else
+  ROUNDTRIP="$(date -ju -f "%Y-%m-%dT%H:%M:%SZ" "$PUBLISHED_AT" +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || true)"
+  if [[ "$ROUNDTRIP" != "$PUBLISHED_AT" ]]; then
+    die "invalid published-at calendar timestamp '${PUBLISHED_AT}'"
+  fi
+fi
+
 DMG_URL="https://github.com/tsndr/Maskerade/releases/download/v${VERSION}/Maskerade-${VERSION}.dmg"
 NOTES_URL="https://github.com/tsndr/Maskerade/releases/tag/v${VERSION}"
 
@@ -142,10 +160,12 @@ if command -v ruby >/dev/null 2>&1; then
 fi
 
 if [[ -n "$OUTPUT_PATH" ]]; then
-  mkdir -p "$(dirname "$OUTPUT_PATH")"
-  TMP_FILE="${OUTPUT_PATH}.tmp.$$"
+  OUT_DIR="$(dirname "$OUTPUT_PATH")"
+  mkdir -p "$OUT_DIR"
+  TMP_FILE="$(mktemp "${OUT_DIR}/.update-manifest.XXXXXX")"
   printf '%s\n' "$MANIFEST_JSON" > "$TMP_FILE"
   mv -f "$TMP_FILE" "$OUTPUT_PATH"
+  TMP_FILE=""
 else
   printf '%s\n' "$MANIFEST_JSON"
 fi

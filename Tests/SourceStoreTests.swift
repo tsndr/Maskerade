@@ -1,4 +1,5 @@
 import CoreGraphics
+import Darwin
 import ImageIO
 import UniformTypeIdentifiers
 import XCTest
@@ -185,7 +186,7 @@ final class SourceStoreTests: XCTestCase {
         XCTAssertNil(store.loadCurrentSource())
     }
 
-    func testPruneRenderedCacheKeepingHashPrefixRemovesOldHashesAndPreservesGeometriesAndTempFiles() throws {
+    func testPruneRenderedCacheKeepingHashPrefixRemovesOldHashesAndLegacyReloadHops() throws {
         let store = SourceStore(baseDirectory: tempDir.appendingPathComponent("Store", isDirectory: true))
         let externalURL = tempDir.appendingPathComponent("photo.png")
         try writeTinyPNG(to: externalURL)
@@ -213,10 +214,11 @@ final class SourceStoreTests: XCTestCase {
         let activeURL = store.renderedURL(for: saved, display: activeDisplay)
         let disconnectedURL = store.renderedURL(for: saved, display: disconnectedDisplay)
         let staleHashURL = store.renderedDirectory.appendingPathComponent("deadbeef_1920x1080_s2_b48_r16.3.png")
+        let staleReloadURL = store.renderedDirectory.appendingPathComponent(".reload-1234.png")
         let dotFileURL = store.renderedDirectory.appendingPathComponent(".keep")
         let tempFileURL = store.renderedDirectory.appendingPathComponent("deadbeef_pending.png.tmp")
 
-        for url in [activeURL, disconnectedURL, staleHashURL, dotFileURL, tempFileURL] {
+        for url in [activeURL, disconnectedURL, staleHashURL, staleReloadURL, dotFileURL, tempFileURL] {
             try Data("x".utf8).write(to: url)
         }
 
@@ -227,6 +229,7 @@ final class SourceStoreTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: dotFileURL.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: tempFileURL.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: staleHashURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staleReloadURL.path))
     }
 
     func testClearSourceRemovesMetadataSourceAndRenderedFiles() throws {
@@ -303,7 +306,7 @@ final class SourceStoreTests: XCTestCase {
         XCTAssertEqual(migrated.assets[savedV1.sha256Prefix], savedV1)
         XCTAssertTrue(migrated.displayOverrides.isEmpty)
 
-        // Import a folder containing 2 valid images, 1 hidden file, and 1 corrupt file.
+        // Import a folder containing 2 valid images, 1 hidden file, and 1 non-image file.
         let folderURL = tempDir.appendingPathComponent("Folder", isDirectory: true)
         try FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: true)
         let imgA = folderURL.appendingPathComponent("01_alpha.png")
@@ -366,6 +369,219 @@ final class SourceStoreTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: savedV1.storedURL.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: importResult.imported[0].storedURL.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: importResult.imported[1].storedURL.path))
+    }
+
+    func testPathTraversalRejectedInMetadataAndConfinedInRenderedURL() throws {
+        let storeDir = tempDir.appendingPathComponent("Store", isDirectory: true)
+        let store = SourceStore(baseDirectory: storeDir)
+        try FileManager.default.createDirectory(at: store.sourceDirectory, withIntermediateDirectories: true)
+
+        let outsideFile = tempDir.appendingPathComponent("outside.png")
+        try writeTinyPNG(to: outsideFile)
+        let insideFile = store.sourceDirectory.appendingPathComponent("source_1234abcd.png")
+        try writeTinyPNG(to: insideFile)
+
+        let badPrefix = SourceWallpaper(
+            storedURL: insideFile,
+            storedFileName: "source_1234abcd.png",
+            originalFileName: "evil.png",
+            originalPath: "/tmp/evil.png",
+            sha256Prefix: "../1234abcd",
+            outputExtension: "png"
+        )
+        let badExt = SourceWallpaper(
+            storedURL: insideFile,
+            storedFileName: "source_1234abcd.png",
+            originalFileName: "evil.png",
+            originalPath: "/tmp/evil.png",
+            sha256Prefix: "1234abcd",
+            outputExtension: "../png"
+        )
+        let badFileName = SourceWallpaper(
+            storedURL: outsideFile,
+            storedFileName: "..",
+            originalFileName: "evil.png",
+            originalPath: "/tmp/evil.png",
+            sha256Prefix: "1234abcd",
+            outputExtension: "png"
+        )
+        let outsideStoredURL = SourceWallpaper(
+            storedURL: outsideFile,
+            storedFileName: "outside.png",
+            originalFileName: "outside.png",
+            originalPath: outsideFile.path,
+            sha256Prefix: "1234abcd",
+            outputExtension: "png"
+        )
+
+        let metadataURL = storeDir.appendingPathComponent("source.json")
+        for malicious in [badPrefix, badExt, badFileName, outsideStoredURL] {
+            let library = WallpaperLibrary(
+                assets: [malicious.sha256Prefix: malicious],
+                defaultPlaylist: WallpaperPlaylist(assetIDs: [malicious.sha256Prefix])
+            )
+            try JSONEncoder().encode(library).write(to: metadataURL)
+            let loaded = store.loadLibrary()
+            XCTAssertTrue(loaded.isEmpty, "Expected malicious asset to be rejected: \(malicious)")
+        }
+
+        // Symlink inside Source/ pointing outside Source/ must also be rejected.
+        let escapeSymlink = store.sourceDirectory.appendingPathComponent("source_abcdef01.png")
+        try FileManager.default.createSymbolicLink(at: escapeSymlink, withDestinationURL: outsideFile)
+        let symlinkAsset = SourceWallpaper(
+            storedURL: escapeSymlink,
+            storedFileName: "source_abcdef01.png",
+            originalFileName: "escape.png",
+            originalPath: "/tmp/escape.png",
+            sha256Prefix: "abcdef01",
+            outputExtension: "png"
+        )
+        let symlinkLibrary = WallpaperLibrary(
+            assets: [symlinkAsset.sha256Prefix: symlinkAsset],
+            defaultPlaylist: WallpaperPlaylist(assetIDs: [symlinkAsset.sha256Prefix])
+        )
+        try JSONEncoder().encode(symlinkLibrary).write(to: metadataURL)
+        XCTAssertTrue(store.loadLibrary().isEmpty)
+
+        // renderedURL sanitizes untrusted sha256Prefix/outputExtension so it never escapes renderedDirectory.
+        let display = DisplayProfile(
+            displayID: 1,
+            uuid: "U1",
+            localizedName: "Main",
+            pixelWidth: 1920,
+            pixelHeight: 1080,
+            backingScaleFactor: 2.0,
+            menuBarHeightPx: 48
+        )
+        let traversalSource = SourceWallpaper(
+            storedURL: insideFile,
+            storedFileName: "source_1234abcd.png",
+            originalFileName: "evil.png",
+            originalPath: "/tmp/evil.png",
+            sha256Prefix: "../../etc/passwd",
+            outputExtension: "png/../../escape"
+        )
+        let rendered = store.renderedURL(for: traversalSource, display: display)
+        XCTAssertEqual(
+            rendered.standardizedFileURL.deletingLastPathComponent(),
+            store.renderedDirectory.standardizedFileURL
+        )
+        XCTAssertFalse(rendered.lastPathComponent.contains("/"))
+        XCTAssertFalse(rendered.lastPathComponent.contains(".."))
+    }
+
+    func testImportFinderLockedImageClearsImmutableFlagAndAllowsCleanup() throws {
+        let lockedURL = tempDir.appendingPathComponent("locked.png")
+        try writeTinyPNG(to: lockedURL, r: 90, g: 140, b: 210)
+
+        let setStatus: Int32 = lockedURL.withUnsafeFileSystemRepresentation { ptr in
+            guard let ptr else { return -1 }
+            return Darwin.chflags(ptr, UInt32(UF_IMMUTABLE))
+        }
+        XCTAssertEqual(setStatus, 0)
+        defer {
+            lockedURL.withUnsafeFileSystemRepresentation { ptr in
+                if let ptr {
+                    _ = Darwin.chflags(ptr, 0)
+                }
+            }
+        }
+
+        let store = SourceStore(baseDirectory: tempDir.appendingPathComponent("Store", isDirectory: true))
+        let saved = try store.saveSource(from: lockedURL)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: saved.storedURL.path))
+
+        var st = stat()
+        let statResult: Int32 = saved.storedURL.withUnsafeFileSystemRepresentation { ptr in
+            guard let ptr else { return -1 }
+            return Darwin.lstat(ptr, &st)
+        }
+        XCTAssertEqual(statResult, 0)
+        XCTAssertEqual(st.st_flags & UInt32(UF_IMMUTABLE), 0)
+
+        // Clearing the store must succeed cleanly without hitting EPERM from inherited UF_IMMUTABLE.
+        XCTAssertNoThrow(try store.clearSource())
+        XCTAssertFalse(FileManager.default.fileExists(atPath: saved.storedURL.path))
+    }
+
+    func testCorruptSourceJSONPreservesCorruptBackupWithoutOverwritingExistingBackup() throws {
+        let storeDir = tempDir.appendingPathComponent("Store", isDirectory: true)
+        let store = SourceStore(baseDirectory: storeDir)
+        try FileManager.default.createDirectory(at: storeDir, withIntermediateDirectories: true)
+
+        let metadataURL = storeDir.appendingPathComponent("source.json")
+        let corruptBackupURL = storeDir.appendingPathComponent("source.json.corrupt")
+        let firstCorruptData = Data("{not valid json 1".utf8)
+        try firstCorruptData.write(to: metadataURL)
+
+        XCTAssertTrue(store.loadLibrary().isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: corruptBackupURL.path))
+        XCTAssertEqual(try Data(contentsOf: corruptBackupURL), firstCorruptData)
+
+        // A second corrupt load must not overwrite the original .corrupt backup.
+        let secondCorruptData = Data("{not valid json 2".utf8)
+        try secondCorruptData.write(to: metadataURL)
+        XCTAssertTrue(store.loadLibrary().isEmpty)
+        XCTAssertEqual(try Data(contentsOf: corruptBackupURL), firstCorruptData)
+    }
+
+    func testImportAssetsEnforcesMaxFilesCapAndContentDeduplication() throws {
+        let folderURL = tempDir.appendingPathComponent("Batch", isDirectory: true)
+        try FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: true)
+
+        let img1 = folderURL.appendingPathComponent("01.png")
+        let img1Dup = folderURL.appendingPathComponent("02_dup.png")
+        let img2 = folderURL.appendingPathComponent("03.png")
+        let img3 = folderURL.appendingPathComponent("04.png")
+        let img4 = folderURL.appendingPathComponent("05.png")
+
+        try writeTinyPNG(to: img1, r: 255, g: 0, b: 0)
+        try FileManager.default.copyItem(at: img1, to: img1Dup)
+        try writeTinyPNG(to: img2, r: 0, g: 255, b: 0)
+        try writeTinyPNG(to: img3, r: 0, g: 0, b: 255)
+        try writeTinyPNG(to: img4, r: 255, g: 255, b: 0)
+
+        let store = SourceStore(baseDirectory: tempDir.appendingPathComponent("Store", isDirectory: true))
+        let result = store.importAssets(from: [folderURL], maxFiles: 2)
+
+        XCTAssertEqual(result.imported.count, 2)
+        XCTAssertEqual(result.imported.map(\.originalFileName), ["01.png", "03.png"])
+        XCTAssertEqual(result.skippedCount, 2)
+        XCTAssertEqual(result.firstErrorDescription, "Reached the maximum of 2 wallpapers per list.")
+    }
+
+    func testImportAssetsRespectsTaskCancellationAndCustomInspector() async throws {
+        let folderURL = tempDir.appendingPathComponent("CancelFolder", isDirectory: true)
+        try FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: true)
+        for i in 0..<4 {
+            try writeTinyPNG(
+                to: folderURL.appendingPathComponent("img_\(i).png"),
+                r: UInt8(i * 50),
+                g: 100,
+                b: 150
+            )
+        }
+
+        let store = SourceStore(baseDirectory: tempDir.appendingPathComponent("Store", isDirectory: true))
+        let cancelledTask = Task { () -> SourceStore.ImportResult in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return store.importAssets(from: [folderURL])
+        }
+        let cancelledResult = await cancelledTask.value
+        XCTAssertTrue(cancelledResult.imported.isEmpty)
+
+        // Verify injected inspectOutputFormat closure is used on the private temp copy.
+        let fakeImage = tempDir.appendingPathComponent("custom.raw")
+        try Data("custom-bytes".utf8).write(to: fakeImage)
+        let customStore = SourceStore(
+            baseDirectory: tempDir.appendingPathComponent("CustomStore", isDirectory: true),
+            inspectOutputFormat: { url in
+                XCTAssertTrue(url.lastPathComponent.hasPrefix(".source."))
+                return "png"
+            }
+        )
+        let imported = try customStore.importAsset(from: fakeImage)
+        XCTAssertEqual(imported.outputExtension, "png")
     }
 
     private func writeTinyPNG(to url: URL, r: UInt8 = 128, g: UInt8 = 128, b: UInt8 = 128) throws {

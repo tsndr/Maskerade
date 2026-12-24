@@ -4,9 +4,12 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
 
-if [[ ! -d "Maskerade.xcodeproj" ]]; then
-  make project
+if ! command -v cwebp >/dev/null 2>&1; then
+  echo "Error: cwebp not found; install it with 'brew install webp' to regenerate site/assets/popover-*.webp" >&2
+  exit 1
 fi
+
+make Maskerade.xcodeproj/project.pbxproj
 
 TEST_RUNNER_MASKERADE_GENERATE_SCREENSHOTS=1 xcodebuild test \
   -project Maskerade.xcodeproj \
@@ -15,9 +18,5 @@ TEST_RUNNER_MASKERADE_GENERATE_SCREENSHOTS=1 xcodebuild test \
   -derivedDataPath build/DerivedData \
   -only-testing:MaskeradeTests/PopoverScreenshotGeneratorTests
 
-if command -v cwebp >/dev/null 2>&1; then
-  cwebp -q 90 docs/assets/popover-dark.png -o site/assets/popover-dark.webp
-  cwebp -q 90 docs/assets/popover-light.png -o site/assets/popover-light.webp
-else
-  echo "Warning: cwebp not found; skipped regenerating site/assets/popover-*.webp (install with: brew install webp)" >&2
-fi
+cwebp -q 90 docs/assets/popover-dark.png -o site/assets/popover-dark.webp
+cwebp -q 90 docs/assets/popover-light.png -o site/assets/popover-light.webp

@@ -1,21 +1,34 @@
+import {
+  DEFAULT_CACHE_TTL_MS,
+  DEFAULT_FETCH_TIMEOUT_MS,
+  DEFAULT_STALE_TTL_MS,
+  fetchGitHubResource,
+  readCacheEntry,
+  writeCacheEntry,
+} from "./github-client.js";
+
 export const REPO_OWNER = "tsndr";
 export const REPO_NAME = "Maskerade";
 export const RELEASES_FALLBACK_URL = `https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/latest`;
 export const RELEASES_LIST_URL = `https://github.com/${REPO_OWNER}/${REPO_NAME}/releases`;
 export const RELEASES_API_URL = `https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/releases/latest`;
-export const RELEASE_CACHE_KEY = "maskerade-latest-release-v1";
-export const RELEASE_CACHE_TTL_MS = 10 * 60 * 1000;
-export const RELEASE_FETCH_TIMEOUT_MS = 6000;
+export const RELEASE_CACHE_KEY = "maskerade-latest-release-v2";
+export const RELEASE_CACHE_TTL_MS = DEFAULT_CACHE_TTL_MS;
+export const RELEASE_STALE_TTL_MS = DEFAULT_STALE_TTL_MS;
+export const RELEASE_FETCH_TIMEOUT_MS = DEFAULT_FETCH_TIMEOUT_MS;
+export const SAFE_DMG_ASSET_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*\.dmg$/i;
 
 const TRUSTED_OWNER_LOWER = REPO_OWNER.toLowerCase();
 const TRUSTED_REPO_LOWER = REPO_NAME.toLowerCase();
 const SEMVER_RE =
   /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/;
+const SAFE_TAG_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/;
+const SAFE_DOWNLOAD_ASSET_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 const BYTE_UNITS = ["B", "KB", "MB", "GB", "TB"];
 
 function isUnsafeSegment(segment) {
-  if (segment === "." || segment === "..") {
+  if (segment === "" || segment === "." || segment === "..") {
     return true;
   }
   let decoded;
@@ -25,8 +38,10 @@ function isUnsafeSegment(segment) {
     return true;
   }
   return (
+    decoded === "" ||
     decoded === "." ||
     decoded === ".." ||
+    decoded.includes("..") ||
     decoded.includes("/") ||
     decoded.includes("\\") ||
     CONTROL_CHAR_RE.test(decoded)
@@ -34,7 +49,12 @@ function isUnsafeSegment(segment) {
 }
 
 function hasUnsafePathSegments(rawUrl, pathname) {
-  if (rawUrl.includes("\\") || CONTROL_CHAR_RE.test(rawUrl)) {
+  if (
+    rawUrl.includes("\\") ||
+    rawUrl.includes("?") ||
+    rawUrl.includes("#") ||
+    CONTROL_CHAR_RE.test(rawUrl)
+  ) {
     return true;
   }
 
@@ -43,7 +63,7 @@ function hasUnsafePathSegments(rawUrl, pathname) {
   if (pathStart === -1) {
     return true;
   }
-  const rawPath = rawUrl.slice(pathStart).split(/[?#]/, 1)[0];
+  const rawPath = rawUrl.slice(pathStart);
 
   for (const segment of rawPath.split("/").slice(1)) {
     if (isUnsafeSegment(segment)) {
@@ -58,7 +78,7 @@ function hasUnsafePathSegments(rawUrl, pathname) {
   return false;
 }
 
-export function isTrustedDownloadUrl(url) {
+export function isTrustedDownloadUrl(url, kind = "any") {
   if (typeof url !== "string" || url.length === 0 || url !== url.trim()) {
     return false;
   }
@@ -79,13 +99,16 @@ export function isTrustedDownloadUrl(url) {
   if (parsed.username !== "" || parsed.password !== "") {
     return false;
   }
+  if (parsed.search !== "" || parsed.hash !== "") {
+    return false;
+  }
   if (hasUnsafePathSegments(url, parsed.pathname)) {
     return false;
   }
 
   const segments = parsed.pathname.split("/");
   if (
-    segments.length < 5 ||
+    segments.length < 4 ||
     segments[0] !== "" ||
     segments[1].toLowerCase() !== TRUSTED_OWNER_LOWER ||
     segments[2].toLowerCase() !== TRUSTED_REPO_LOWER ||
@@ -94,7 +117,26 @@ export function isTrustedDownloadUrl(url) {
     return false;
   }
 
-  return true;
+  const isReleasePage =
+    segments.length === 4 ||
+    (segments.length === 5 && segments[4] === "latest") ||
+    (segments.length === 6 &&
+      segments[4] === "tag" &&
+      SAFE_TAG_SEGMENT_RE.test(segments[5]));
+
+  const isAssetDownload =
+    segments.length === 7 &&
+    segments[4] === "download" &&
+    SAFE_TAG_SEGMENT_RE.test(segments[5]) &&
+    SAFE_DOWNLOAD_ASSET_SEGMENT_RE.test(segments[6]);
+
+  if (kind === "download") {
+    return isAssetDownload;
+  }
+  if (kind === "release") {
+    return isReleasePage;
+  }
+  return isAssetDownload || isReleasePage;
 }
 
 export function sanitizeVersion(tag) {
@@ -120,14 +162,12 @@ export function sanitizeVersion(tag) {
   return normalized;
 }
 
-function isSafeDmgAssetName(name) {
+export function isSafeDmgAssetName(name) {
   return (
     typeof name === "string" &&
-    name.length > 4 &&
-    name.toLowerCase().endsWith(".dmg") &&
-    !name.includes("/") &&
-    !name.includes("\\") &&
-    !CONTROL_CHAR_RE.test(name)
+    name.length <= 128 &&
+    !name.includes("..") &&
+    SAFE_DMG_ASSET_NAME_RE.test(name)
   );
 }
 
@@ -149,7 +189,7 @@ export function resolveLatestRelease(payload) {
   }
 
   const version = sanitizeVersion(payload.tag_name);
-  const releaseUrl = isTrustedDownloadUrl(payload.html_url)
+  const releaseUrl = isTrustedDownloadUrl(payload.html_url, "release")
     ? payload.html_url
     : RELEASES_FALLBACK_URL;
 
@@ -161,7 +201,7 @@ export function resolveLatestRelease(payload) {
     if (!isSafeDmgAssetName(asset.name)) {
       continue;
     }
-    if (!isTrustedDownloadUrl(asset.browser_download_url)) {
+    if (!isTrustedDownloadUrl(asset.browser_download_url, "download")) {
       continue;
     }
 
@@ -187,6 +227,54 @@ export function resolveLatestRelease(payload) {
   };
 }
 
+export function validateCachedRelease(data) {
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    return null;
+  }
+
+  const version = sanitizeVersion(data.version);
+  const releaseUrl = isTrustedDownloadUrl(data.releaseUrl, "release")
+    ? data.releaseUrl
+    : RELEASES_FALLBACK_URL;
+
+  const hasValidDirectDownload =
+    data.isDirectDownload === true &&
+    isSafeDmgAssetName(data.assetName) &&
+    isTrustedDownloadUrl(data.downloadUrl, "download");
+
+  if (version === null && !hasValidDirectDownload) {
+    return null;
+  }
+
+  const sizeBytes =
+    hasValidDirectDownload &&
+    typeof data.sizeBytes === "number" &&
+    Number.isSafeInteger(data.sizeBytes) &&
+    data.sizeBytes > 0
+      ? data.sizeBytes
+      : null;
+
+  return {
+    version,
+    downloadUrl: hasValidDirectDownload ? data.downloadUrl : RELEASES_FALLBACK_URL,
+    releaseUrl,
+    assetName: hasValidDirectDownload ? data.assetName : null,
+    sizeBytes,
+    isDirectDownload: hasValidDirectDownload,
+  };
+}
+
+function toMinimalRelease(releaseOrPayload) {
+  if (!releaseOrPayload || typeof releaseOrPayload !== "object" || Array.isArray(releaseOrPayload)) {
+    return null;
+  }
+  const candidate =
+    "tag_name" in releaseOrPayload || "assets" in releaseOrPayload || "html_url" in releaseOrPayload
+      ? resolveLatestRelease(releaseOrPayload)
+      : releaseOrPayload;
+  return validateCachedRelease(candidate);
+}
+
 export function formatBytes(bytes) {
   if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes <= 0) {
     return null;
@@ -205,55 +293,57 @@ export function formatBytes(bytes) {
   return `${value.toFixed(1)} ${BYTE_UNITS[unitIndex]}`;
 }
 
-export function readCachedRelease(storage, now = Date.now(), ttlMs = RELEASE_CACHE_TTL_MS) {
-  if (!storage || typeof storage.getItem !== "function") {
-    return null;
-  }
-  let raw;
-  try {
-    raw = storage.getItem(RELEASE_CACHE_KEY);
-  } catch {
-    return null;
-  }
-  if (!raw) {
-    return null;
-  }
-  let parsed;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return null;
-  }
-  if (
-    !parsed ||
-    typeof parsed !== "object" ||
-    typeof parsed.fetchedAt !== "number" ||
-    !Number.isFinite(parsed.fetchedAt) ||
-    now < parsed.fetchedAt ||
-    now - parsed.fetchedAt >= ttlMs
-  ) {
-    return null;
-  }
-  const release = resolveLatestRelease(parsed.payload);
-  return release.version ? release : null;
+export function readCachedRelease(
+  storage,
+  now = Date.now(),
+  ttlMs = RELEASE_CACHE_TTL_MS,
+  { allowStale = false, maxStaleMs = RELEASE_STALE_TTL_MS } = {},
+) {
+  const entry = readCacheEntry(storage, RELEASE_CACHE_KEY, validateCachedRelease, {
+    now,
+    ttlMs,
+    maxStaleMs: allowStale ? maxStaleMs : ttlMs,
+  });
+  return entry ? entry.value : null;
 }
 
-export function writeCachedRelease(storage, payload, now = Date.now()) {
-  if (!storage || typeof storage.setItem !== "function") {
+export function writeCachedRelease(storage, releaseOrPayload, now = Date.now()) {
+  const sanitized = toMinimalRelease(releaseOrPayload);
+  if (!sanitized) {
     return false;
   }
-  try {
-    storage.setItem(
-      RELEASE_CACHE_KEY,
-      JSON.stringify({
-        fetchedAt: now,
-        payload,
-      }),
-    );
-    return true;
-  } catch {
-    return false;
-  }
+  return writeCacheEntry(storage, RELEASE_CACHE_KEY, sanitized, now);
+}
+
+export function fetchLatestRelease({
+  storage,
+  now = () => Date.now(),
+  fetchImpl = globalThis.fetch,
+  setTimeoutImpl = globalThis.setTimeout,
+  clearTimeoutImpl = globalThis.clearTimeout,
+  AbortControllerImpl = globalThis.AbortController,
+  timeoutMs = RELEASE_FETCH_TIMEOUT_MS,
+  ttlMs = RELEASE_CACHE_TTL_MS,
+  maxStaleMs = RELEASE_STALE_TTL_MS,
+} = {}) {
+  return fetchGitHubResource({
+    url: RELEASES_API_URL,
+    cacheKey: RELEASE_CACHE_KEY,
+    storage,
+    validateCached: validateCachedRelease,
+    parseResponse(payload) {
+      const release = resolveLatestRelease(payload);
+      return release.version !== null || release.isDirectDownload ? release : null;
+    },
+    ttlMs,
+    maxStaleMs,
+    timeoutMs,
+    now,
+    fetchImpl,
+    setTimeoutImpl,
+    clearTimeoutImpl,
+    AbortControllerImpl,
+  });
 }
 
 export function formatReleasePresentation(release) {
@@ -279,7 +369,7 @@ export function formatReleasePresentation(release) {
       release &&
       release.releaseUrl &&
       release.releaseUrl !== RELEASES_FALLBACK_URL &&
-      isTrustedDownloadUrl(release.releaseUrl),
+      isTrustedDownloadUrl(release.releaseUrl, "release"),
   );
 
   return {

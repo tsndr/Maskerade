@@ -222,6 +222,52 @@ final class WallpaperRendererTests: XCTestCase {
         XCTAssertLessThan(visualBottomRight.b, 60)
     }
 
+    func testRenderTIFFOrientationFallbackRotatesQuadrants() throws {
+        // Verify TIFF sub-dictionary fallback when top-level orientation is absent.
+        let tiffOnlyProps: [CFString: Any] = [
+            kCGImagePropertyTIFFDictionary: [
+                kCGImagePropertyTIFFOrientation: 6,
+            ],
+        ]
+        XCTAssertEqual(WallpaperRenderer.imageOrientation(from: tiffOnlyProps), 6)
+
+        let sourceURL = tempDir.appendingPathComponent("quadrants_tiff6.tiff")
+        try makeFourQuadrantImage(
+            width: 400,
+            height: 200,
+            to: sourceURL,
+            uti: UTType.tiff.identifier as CFString,
+            orientation: 6
+        )
+
+        let display = DisplayProfile(
+            displayID: 40,
+            uuid: "TIFF-ROTATED",
+            localizedName: "Rotated Display",
+            pixelWidth: 200,
+            pixelHeight: 440,
+            backingScaleFactor: 1.0,
+            menuBarHeightPx: 40
+        )
+
+        let format = try XCTUnwrap(WallpaperRenderer.inspectDecodableOutputFormat(at: sourceURL))
+        let outputURL = tempDir.appendingPathComponent("rotated_tiff.\(format.fileExtension)")
+        let result = try WallpaperRenderer().render(sourceURL: sourceURL, for: display, to: outputURL)
+        XCTAssertFalse(result.wasUpscaled)
+
+        let bitmap = try loadBitmap(at: outputURL)
+        XCTAssertEqual(bitmap.width, 200)
+        XCTAssertEqual(bitmap.height, 440)
+
+        let visualTopLeft = bitmap.pixel(x: 50, y: 140)
+        XCTAssertLessThan(visualTopLeft.r, 60)
+        XCTAssertGreaterThan(visualTopLeft.b, 200)
+
+        let visualTopRight = bitmap.pixel(x: 150, y: 140)
+        XCTAssertGreaterThan(visualTopRight.r, 200)
+        XCTAssertLessThan(visualTopRight.b, 60)
+    }
+
     func testRenderExtendedRangeHDRColorSpacesSucceedViaFallback() throws {
         let display = DisplayProfile(
             displayID: 5,
@@ -247,7 +293,8 @@ final class WallpaperRendererTests: XCTestCase {
                 "Expected extended-range input for \(label)"
             )
 
-            let outputURL = tempDir.appendingPathComponent("\(label)_out.png")
+            let format = try XCTUnwrap(WallpaperRenderer.inspectDecodableOutputFormat(at: sourceURL))
+            let outputURL = tempDir.appendingPathComponent("\(label)_out.\(format.fileExtension)")
             let result = try WallpaperRenderer().render(sourceURL: sourceURL, for: display, to: outputURL)
             XCTAssertEqual(result.pixelWidth, 200)
             XCTAssertEqual(result.pixelHeight, 160)
@@ -257,14 +304,79 @@ final class WallpaperRendererTests: XCTestCase {
 
             let bitmap = try loadBitmap(at: outputURL)
             let bar = bitmap.pixel(x: 100, y: 5)
-            XCTAssertEqual(bar.r, 0)
-            XCTAssertEqual(bar.g, 0)
-            XCTAssertEqual(bar.b, 0)
+            XCTAssertLessThanOrEqual(bar.r, 3)
+            XCTAssertLessThanOrEqual(bar.g, 3)
+            XCTAssertLessThanOrEqual(bar.b, 3)
 
             let center = bitmap.pixel(x: 100, y: 90)
             XCTAssertGreaterThan(center.r, 180)
             XCTAssertLessThan(center.g, 80)
         }
+    }
+
+    func testRenderNormalizesLinearRGBAndUltraWideColorSpacesToGammaEncodedOutput() throws {
+        let display = DisplayProfile(
+            displayID: 50,
+            uuid: "LINEAR-DISPLAY",
+            localizedName: "Linear Display",
+            pixelWidth: 200,
+            pixelHeight: 160,
+            backingScaleFactor: 2.0,
+            menuBarHeightPx: 20
+        )
+        let renderer = WallpaperRenderer()
+
+        // Linear sRGB -> normalized to gamma-encoded sRGB to avoid 8-bit shadow banding.
+        let linearSRGBURL = tempDir.appendingPathComponent("linear_srgb.png")
+        try makeSolidImage(
+            width: 200,
+            height: 160,
+            r: 55,
+            g: 55,
+            b: 55,
+            to: linearSRGBURL,
+            colorSpaceName: CGColorSpace.linearSRGB
+        )
+        let linearSRGBOut = tempDir.appendingPathComponent("linear_srgb_out.png")
+        _ = try renderer.render(sourceURL: linearSRGBURL, for: display, to: linearSRGBOut)
+        let linearSRGBImage = try loadCGImage(at: linearSRGBOut)
+        XCTAssertEqual(linearSRGBImage.colorSpace?.name, CGColorSpace.sRGB)
+        let midtone = try loadBitmap(at: linearSRGBOut).pixel(x: 100, y: 90)
+        // Linear 55/255 (~0.216) converted to sRGB gamma is ~127, not ~55.
+        XCTAssertGreaterThan(midtone.r, 110)
+        XCTAssertLessThan(midtone.r, 145)
+
+        // Linear Display P3 -> normalized to gamma-encoded Display P3.
+        let linearP3URL = tempDir.appendingPathComponent("linear_p3.png")
+        try makeSolidImage(
+            width: 200,
+            height: 160,
+            r: 180,
+            g: 40,
+            b: 40,
+            to: linearP3URL,
+            colorSpaceName: CGColorSpace.linearDisplayP3
+        )
+        let linearP3Out = tempDir.appendingPathComponent("linear_p3_out.png")
+        _ = try renderer.render(sourceURL: linearP3URL, for: display, to: linearP3Out)
+        let linearP3Image = try loadCGImage(at: linearP3Out)
+        XCTAssertEqual(linearP3Image.colorSpace?.name, CGColorSpace.displayP3)
+
+        // ProPhoto/ROMM RGB -> normalized to Display P3.
+        let rommURL = tempDir.appendingPathComponent("romm.png")
+        try makeSolidImage(
+            width: 200,
+            height: 160,
+            r: 200,
+            g: 60,
+            b: 40,
+            to: rommURL,
+            colorSpaceName: CGColorSpace.rommrgb
+        )
+        let rommOut = tempDir.appendingPathComponent("romm_out.png")
+        _ = try renderer.render(sourceURL: rommURL, for: display, to: rommOut)
+        let rommImage = try loadCGImage(at: rommOut)
+        XCTAssertEqual(rommImage.colorSpace?.name, CGColorSpace.displayP3)
     }
 
     func testRenderColorSpaceGrayscaleCMYKFallbackAndDisplayP3Preservation() throws {
@@ -295,7 +407,8 @@ final class WallpaperRendererTests: XCTestCase {
         // CMYK -> falls back to sRGB.
         let cmykURL = tempDir.appendingPathComponent("cmyk.tiff")
         try makeCMYKImage(width: 200, height: 160, to: cmykURL)
-        let cmykOut = tempDir.appendingPathComponent("cmyk_out.png")
+        let cmykFormat = try XCTUnwrap(WallpaperRenderer.inspectDecodableOutputFormat(at: cmykURL))
+        let cmykOut = tempDir.appendingPathComponent("cmyk_out.\(cmykFormat.fileExtension)")
         _ = try renderer.render(sourceURL: cmykURL, for: display, to: cmykOut)
         let cmykCG = try loadCGImage(at: cmykOut)
         XCTAssertEqual(cmykCG.colorSpace?.model, .rgb)
@@ -321,24 +434,34 @@ final class WallpaperRendererTests: XCTestCase {
         XCTAssertEqual(p3CG.colorSpace?.name, CGColorSpace.displayP3)
     }
 
-    func testPreferredOutputFormatAllowsPNGJPEGHEICAndFallsBackToPNG() throws {
+    func testOutputFormatPreservesPNGJPEGHEICAndDefaultsOtherFormatsToHEICOrJPEG() throws {
+        let supportedDestTypes = Set((CGImageDestinationCopyTypeIdentifiers() as? [String]) ?? [])
+        let expectedDefaultUTI: String
+        let expectedDefaultExtension: String
+        if supportedDestTypes.contains(UTType.heic.identifier) {
+            expectedDefaultUTI = UTType.heic.identifier
+            expectedDefaultExtension = UTType.heic.preferredFilenameExtension ?? "heic"
+        } else {
+            expectedDefaultUTI = UTType.jpeg.identifier
+            expectedDefaultExtension = UTType.jpeg.preferredFilenameExtension ?? "jpg"
+        }
+
         let pngURL = tempDir.appendingPathComponent("in.png")
         try makeSolidImage(width: 16, height: 16, r: 10, g: 20, b: 30, to: pngURL, uti: UTType.png.identifier as CFString)
-        let pngFormat = WallpaperRenderer.preferredOutputFormat(for: pngURL)
+        let pngFormat = try XCTUnwrap(WallpaperRenderer.inspectDecodableOutputFormat(at: pngURL))
         XCTAssertEqual(pngFormat.uti as String, UTType.png.identifier)
         XCTAssertEqual(pngFormat.fileExtension, "png")
 
         let jpgURL = tempDir.appendingPathComponent("in.jpg")
         try makeSolidImage(width: 16, height: 16, r: 10, g: 20, b: 30, to: jpgURL, uti: UTType.jpeg.identifier as CFString)
-        let jpgFormat = WallpaperRenderer.preferredOutputFormat(for: jpgURL)
+        let jpgFormat = try XCTUnwrap(WallpaperRenderer.inspectDecodableOutputFormat(at: jpgURL))
         XCTAssertEqual(jpgFormat.uti as String, UTType.jpeg.identifier)
         XCTAssertEqual(jpgFormat.fileExtension, UTType.jpeg.preferredFilenameExtension ?? "jpeg")
 
-        let supportedDestTypes = Set((CGImageDestinationCopyTypeIdentifiers() as? [String]) ?? [])
         if supportedDestTypes.contains(UTType.heic.identifier) {
             let heicURL = tempDir.appendingPathComponent("in.heic")
             try makeSolidImage(width: 16, height: 16, r: 10, g: 20, b: 30, to: heicURL, uti: UTType.heic.identifier as CFString)
-            let heicFormat = WallpaperRenderer.preferredOutputFormat(for: heicURL)
+            let heicFormat = try XCTUnwrap(WallpaperRenderer.inspectDecodableOutputFormat(at: heicURL))
             XCTAssertEqual(heicFormat.uti as String, UTType.heic.identifier)
             XCTAssertEqual(heicFormat.fileExtension, UTType.heic.preferredFilenameExtension ?? "heic")
         }
@@ -350,14 +473,86 @@ final class WallpaperRendererTests: XCTestCase {
         ] {
             let url = tempDir.appendingPathComponent("in.\(ext)")
             try makeSolidImage(width: 16, height: 16, r: 10, g: 20, b: 30, to: url, uti: uti)
-            let format = WallpaperRenderer.preferredOutputFormat(for: url)
-            XCTAssertEqual(format.uti as String, UTType.png.identifier, "Expected PNG fallback for \(ext)")
-            XCTAssertEqual(format.fileExtension, "png")
+            let format = try XCTUnwrap(WallpaperRenderer.inspectDecodableOutputFormat(at: url))
+            XCTAssertEqual(format.uti as String, expectedDefaultUTI, "Expected HEIC/JPEG default for \(ext)")
+            XCTAssertEqual(format.fileExtension, expectedDefaultExtension)
         }
 
-        let missingFormat = WallpaperRenderer.preferredOutputFormat(for: tempDir.appendingPathComponent("missing.png"))
-        XCTAssertEqual(missingFormat.uti as String, UTType.png.identifier)
-        XCTAssertEqual(missingFormat.fileExtension, "png")
+        // Minimal 1x1 lossless WebP verifies WebP photographic inputs also default to HEIC/JPEG.
+        let webpURL = tempDir.appendingPathComponent("in.webp")
+        let minimalWebP = Data([
+            0x52, 0x49, 0x46, 0x46, 0x1A, 0x00, 0x00, 0x00,
+            0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x4C,
+            0x0D, 0x00, 0x00, 0x00, 0x2F, 0x00, 0x00, 0x00,
+            0x10, 0x07, 0x10, 0x11, 0x11, 0x88, 0x88, 0xFE,
+            0x07, 0x00,
+        ])
+        try minimalWebP.write(to: webpURL)
+        let webpFormat = try XCTUnwrap(WallpaperRenderer.inspectDecodableOutputFormat(at: webpURL))
+        XCTAssertEqual(webpFormat.uti as String, expectedDefaultUTI)
+        XCTAssertEqual(webpFormat.fileExtension, expectedDefaultExtension)
+
+        XCTAssertNil(WallpaperRenderer.inspectDecodableOutputFormat(at: tempDir.appendingPathComponent("missing.png")))
+    }
+
+    func testRenderUsesPrimaryImageIndexOnMultiImageContainer() throws {
+        let multiURL = tempDir.appendingPathComponent("multi.tiff")
+        let red = try makeSolidCGImage(width: 120, height: 100, r: 230, g: 20, b: 20)
+        let blue = try makeSolidCGImage(width: 120, height: 100, r: 20, g: 40, b: 230)
+
+        let dest = try XCTUnwrap(
+            CGImageDestinationCreateWithURL(multiURL as CFURL, UTType.tiff.identifier as CFString, 2, nil)
+        )
+        CGImageDestinationAddImage(dest, red, nil)
+        CGImageDestinationAddImage(dest, blue, nil)
+        XCTAssertTrue(CGImageDestinationFinalize(dest))
+
+        let source = try XCTUnwrap(CGImageSourceCreateWithURL(multiURL as CFURL, nil))
+        XCTAssertEqual(CGImageSourceGetCount(source), 2)
+        let primaryIndex = CGImageSourceGetPrimaryImageIndex(source)
+        XCTAssertEqual(primaryIndex, 0)
+
+        let format = try XCTUnwrap(WallpaperRenderer.inspectDecodableOutputFormat(at: multiURL))
+        let display = DisplayProfile(
+            displayID: 51,
+            uuid: "MULTI",
+            localizedName: "Multi",
+            pixelWidth: 120,
+            pixelHeight: 100,
+            backingScaleFactor: 1.0,
+            menuBarHeightPx: 10
+        )
+        let outputURL = tempDir.appendingPathComponent("multi_out.\(format.fileExtension)")
+        let result = try WallpaperRenderer().render(sourceURL: multiURL, for: display, to: outputURL)
+        XCTAssertEqual(result.pixelWidth, 120)
+        XCTAssertEqual(result.pixelHeight, 100)
+
+        let center = try loadBitmap(at: outputURL).pixel(x: 60, y: 60)
+        XCTAssertGreaterThan(center.r, 180)
+        XCTAssertLessThan(center.b, 80)
+    }
+
+    func testRenderReportsWasUpscaledForCappedUltraWidePanorama() throws {
+        // 16000x1000 grayscale source has sourceScale == 1.0 on a 1000x1000 display,
+        // but exceeds maxDecodePixelCap (12288) so the decoded thumbnail is 12288x768 and must upscale.
+        let panoURL = tempDir.appendingPathComponent("panorama.png")
+        try makeGrayscaleImage(width: 16_000, height: 1_000, gray: 0.6, to: panoURL)
+
+        let display = DisplayProfile(
+            displayID: 52,
+            uuid: "PANO",
+            localizedName: "Square",
+            pixelWidth: 1000,
+            pixelHeight: 1000,
+            backingScaleFactor: 1.0,
+            menuBarHeightPx: 0
+        )
+        let outputURL = tempDir.appendingPathComponent("pano_out.png")
+        let result = try WallpaperRenderer().render(sourceURL: panoURL, for: display, to: outputURL)
+
+        XCTAssertEqual(result.pixelWidth, 1000)
+        XCTAssertEqual(result.pixelHeight, 1000)
+        XCTAssertTrue(result.wasUpscaled)
     }
 
     func testCanDecodeImageValidatesPNGAndRejectsCorruptAndSVG() throws {
@@ -381,7 +576,7 @@ final class WallpaperRendererTests: XCTestCase {
         XCTAssertFalse(WallpaperRenderer.canDecodeImage(at: tempDir.appendingPathComponent("missing.png")))
     }
 
-    func testRenderZeroMenuBarClampedMenuBarAndTinyCanvasCornerRadius() throws {
+    func testRenderZeroMenuBarClampedMenuBarTinyCanvasAndNonFiniteScale() throws {
         let sourceURL = tempDir.appendingPathComponent("solid_red.png")
         try makeSolidImage(width: 400, height: 300, r: 240, g: 20, b: 30, to: sourceURL)
 
@@ -447,6 +642,21 @@ final class WallpaperRendererTests: XCTestCase {
         let tinyBitmap = try loadBitmap(at: tinyOut)
         let tinyCenter = tinyBitmap.pixel(x: 5, y: 6)
         XCTAssertGreaterThan(tinyCenter.r, 180)
+
+        // Non-finite backing scale factor falls back cleanly without producing NaN corner paths.
+        let nonFiniteScaleDisplay = DisplayProfile(
+            displayID: 12,
+            uuid: "NONFINITE",
+            localizedName: "NonFinite",
+            pixelWidth: 200,
+            pixelHeight: 150,
+            backingScaleFactor: .nan,
+            menuBarHeightPx: 20
+        )
+        let nonFiniteOut = tempDir.appendingPathComponent("nonfinite.png")
+        let nonFiniteResult = try WallpaperRenderer().render(sourceURL: sourceURL, for: nonFiniteScaleDisplay, to: nonFiniteOut)
+        XCTAssertEqual(nonFiniteResult.pixelWidth, 200)
+        XCTAssertEqual(nonFiniteResult.pixelHeight, 150)
     }
 
     func testAtomicOverwriteAndConcurrentRendersToSameDestination() async throws {
@@ -518,19 +728,13 @@ final class WallpaperRendererTests: XCTestCase {
 
         let missingURL = tempDir.appendingPathComponent("does-not-exist.png")
         XCTAssertThrowsError(try renderer.render(sourceURL: missingURL, for: display, to: outputURL)) { error in
-            guard case WallpaperRendererError.unreadableSource = error else {
-                XCTFail("Expected unreadableSource, got \(error)")
-                return
-            }
+            XCTAssertEqual(error as? WallpaperRendererError, .unreadableSource(missingURL))
         }
 
         let corruptURL = tempDir.appendingPathComponent("corrupt.png")
         try Data("not an image".utf8).write(to: corruptURL)
         XCTAssertThrowsError(try renderer.render(sourceURL: corruptURL, for: display, to: outputURL)) { error in
-            guard case WallpaperRendererError.unreadableSource = error else {
-                XCTFail("Expected unreadableSource, got \(error)")
-                return
-            }
+            XCTAssertEqual(error as? WallpaperRendererError, .unreadableSource(corruptURL))
         }
     }
 
@@ -547,17 +751,14 @@ final class WallpaperRendererTests: XCTestCase {
         }
     }
 
-    private func makeSolidImage(
+    private func makeSolidCGImage(
         width: Int,
         height: Int,
         r: UInt8,
         g: UInt8,
         b: UInt8,
-        to url: URL,
-        uti: CFString = UTType.png.identifier as CFString,
-        orientation: Int? = nil,
         colorSpaceName: CFString = CGColorSpace.sRGB
-    ) throws {
+    ) throws -> CGImage {
         let space = try XCTUnwrap(CGColorSpace(name: colorSpaceName))
         let ctx = try XCTUnwrap(
             CGContext(
@@ -571,10 +772,37 @@ final class WallpaperRendererTests: XCTestCase {
             )
         )
 
-        ctx.setFillColor(red: CGFloat(r) / 255.0, green: CGFloat(g) / 255.0, blue: CGFloat(b) / 255.0, alpha: 1)
+        let color = try XCTUnwrap(
+            CGColor(
+                colorSpace: space,
+                components: [CGFloat(r) / 255.0, CGFloat(g) / 255.0, CGFloat(b) / 255.0, 1.0]
+            )
+        )
+        ctx.setFillColor(color)
         ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
 
-        let cgImage = try XCTUnwrap(ctx.makeImage())
+        return try XCTUnwrap(ctx.makeImage())
+    }
+
+    private func makeSolidImage(
+        width: Int,
+        height: Int,
+        r: UInt8,
+        g: UInt8,
+        b: UInt8,
+        to url: URL,
+        uti: CFString = UTType.png.identifier as CFString,
+        orientation: Int? = nil,
+        colorSpaceName: CFString = CGColorSpace.sRGB
+    ) throws {
+        let cgImage = try makeSolidCGImage(
+            width: width,
+            height: height,
+            r: r,
+            g: g,
+            b: b,
+            colorSpaceName: colorSpaceName
+        )
         try writeImage(cgImage, to: url, uti: uti, orientation: orientation)
     }
 
@@ -622,7 +850,8 @@ final class WallpaperRendererTests: XCTestCase {
         height: Int,
         to url: URL,
         uti: CFString,
-        orientation: Int? = nil
+        orientation: Int? = nil,
+        tiffOrientationOnly: Int? = nil
     ) throws {
         let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
         let ctx = try XCTUnwrap(
@@ -657,7 +886,13 @@ final class WallpaperRendererTests: XCTestCase {
         ctx.fill(CGRect(x: halfW, y: 0, width: halfW, height: halfH))
 
         let cgImage = try XCTUnwrap(ctx.makeImage())
-        try writeImage(cgImage, to: url, uti: uti, orientation: orientation)
+        try writeImage(
+            cgImage,
+            to: url,
+            uti: uti,
+            orientation: orientation,
+            tiffOrientationOnly: tiffOrientationOnly
+        )
     }
 
     private func makeFloatExtendedImage(
@@ -735,12 +970,18 @@ final class WallpaperRendererTests: XCTestCase {
         _ cgImage: CGImage,
         to url: URL,
         uti: CFString,
-        orientation: Int? = nil
+        orientation: Int? = nil,
+        tiffOrientationOnly: Int? = nil
     ) throws {
         let dest = try XCTUnwrap(CGImageDestinationCreateWithURL(url as CFURL, uti, 1, nil))
         var props: [CFString: Any] = [:]
         if let orientation {
             props[kCGImagePropertyOrientation] = orientation
+        }
+        if let tiffOrientationOnly {
+            props[kCGImagePropertyTIFFDictionary] = [
+                kCGImagePropertyTIFFOrientation: tiffOrientationOnly,
+            ]
         }
         CGImageDestinationAddImage(dest, cgImage, props as CFDictionary)
         XCTAssertTrue(CGImageDestinationFinalize(dest))

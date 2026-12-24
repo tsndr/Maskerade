@@ -3,6 +3,11 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src https://api.github.com; base-uri 'none'; form-action 'none';"
+    />
+    <meta name="referrer" content="strict-origin-when-cross-origin" />
     <title>Maskerade: Seamless black menu bars and clean window edges for macOS</title>
     <meta
       name="description"
@@ -39,24 +44,13 @@
       name="twitter:image:alt"
       content="Maskerade for macOS blending the MacBook notch into a pure-black menu bar with continuous rounded wallpaper corners"
     />
-    <script>
-      (function () {
-        var pref = "auto";
-        try {
-          var saved = localStorage.getItem("maskerade-theme");
-          if (saved === "light" || saved === "dark" || saved === "auto") {
-            pref = saved;
-          }
-        } catch (e) {}
-        var prefersDark =
-          window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
-        var resolved = pref === "auto" ? (prefersDark ? "dark" : "light") : pref;
-        var root = document.documentElement;
-        root.dataset.themePref = pref;
-        root.dataset.theme = resolved;
-      })();
-    </script>
+    <script src="theme-init.js"></script>
+    <link rel="preload" as="image" href="assets/wallpaper-twilight.webp" fetchpriority="high" />
     <link rel="stylesheet" href="styles.css" />
+    <link rel="modulepreload" href="lib/preview-model.js" />
+    <link rel="modulepreload" href="lib/github-client.js" />
+    <link rel="modulepreload" href="lib/release-resolver.js" />
+    <link rel="modulepreload" href="lib/repo-stats.js" />
     <script type="module" src="app.js"></script>
   </head>
   <body>
@@ -139,7 +133,7 @@
               />
             </svg>
             <span class="header-star-label">Star</span>
-            <span class="star-count-pill" data-star-count hidden></span>
+            <span class="star-count-pill" data-star-count hidden><span data-star-count-value></span><span class="sr-only" data-star-count-unit> stars</span></span>
           </a>
           <a
             class="btn btn-primary btn-sm"
@@ -162,14 +156,14 @@
               src="assets/icon-dark.webp"
               width="76"
               height="76"
-              alt="Maskerade app icon"
+              alt=""
             />
             <img
               class="theme-img theme-img-light"
               src="assets/icon-light.webp"
               width="76"
               height="76"
-              alt="Maskerade app icon"
+              alt=""
             />
           </div>
 
@@ -201,7 +195,7 @@
                 />
               </svg>
               <span>Star on GitHub</span>
-              <span class="star-count-pill" data-star-count hidden></span>
+              <span class="star-count-pill" data-star-count hidden><span data-star-count-value></span><span class="sr-only" data-star-count-unit> stars</span></span>
             </a>
           </div>
 
@@ -224,7 +218,6 @@
                   class="compare-frame"
                   id="compare-frame"
                   data-hero-wallpaper="twilight"
-                  style="--split: 52%"
                 >
                   <div class="compare-layer compare-before" aria-hidden="true">
                     <div class="compare-wallpaper-surface" data-hero-surface>
@@ -233,6 +226,7 @@
                         src="assets/wallpaper-twilight.webp"
                         width="1440"
                         height="900"
+                        fetchpriority="high"
                         alt=""
                       />
                     </div>
@@ -249,8 +243,8 @@
                         <span class="sim-menu-item">View</span>
                       </div>
                       <div class="sim-menubar-right">
-                        <span class="sim-icon-slot sim-maskerade-slot" aria-hidden="true"></span>
-                        <span class="sim-icon-slot sim-status-wifi" aria-hidden="true">
+                        <span class="sim-icon-slot" aria-hidden="true"></span>
+                        <span class="sim-icon-slot" aria-hidden="true">
                           <svg viewBox="0 0 18 14" width="14" height="11" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round">
                             <path d="M1.6 4.7a10.4 10.4 0 0 1 14.8 0" />
                             <path d="M4.4 7.6a6.5 6.5 0 0 1 9.2 0" />
@@ -303,6 +297,7 @@
                         src="assets/wallpaper-twilight.webp"
                         width="1440"
                         height="900"
+                        fetchpriority="high"
                         alt=""
                       />
                     </div>
@@ -319,13 +314,13 @@
                         <span class="sim-menu-item">View</span>
                       </div>
                       <div class="sim-menubar-right">
-                        <span class="sim-icon-slot sim-maskerade-slot" aria-hidden="true">
+                        <span class="sim-icon-slot" aria-hidden="true">
                           <svg viewBox="0 0 18 14" width="14.5" height="11.5" fill="none">
                             <rect x="1" y="1" width="16" height="12" rx="2.6" stroke="currentColor" stroke-width="1.5" />
                             <path d="M1.75 3.6c0-1.02.83-1.85 1.85-1.85h10.8c1.02 0 1.85.83 1.85 1.85v1.3H1.75V3.6Z" fill="currentColor" />
                           </svg>
                         </span>
-                        <span class="sim-icon-slot sim-status-wifi" aria-hidden="true">
+                        <span class="sim-icon-slot" aria-hidden="true">
                           <svg viewBox="0 0 18 14" width="14" height="11" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round">
                             <path d="M1.6 4.7a10.4 10.4 0 0 1 14.8 0" />
                             <path d="M4.4 7.6a6.5 6.5 0 0 1 9.2 0" />
@@ -492,19 +487,21 @@
             <div class="popover-showcase-media">
               <div class="popover-shot-frame">
                 <img
-                  class="theme-img theme-img-dark popover-shot"
+                  class="theme-img theme-img-dark"
                   src="assets/popover-dark.webp"
                   width="1120"
                   height="1000"
                   loading="lazy"
+                  decoding="async"
                   alt="Maskerade menu bar popover in dark mode showing a 3-wallpaper shuffle playlist, All Displays default, Built-in Retina Display, and customized Studio Display"
                 />
                 <img
-                  class="theme-img theme-img-light popover-shot"
+                  class="theme-img theme-img-light"
                   src="assets/popover-light.webp"
                   width="1120"
                   height="1000"
                   loading="lazy"
+                  decoding="async"
                   alt="Maskerade menu bar popover in light mode showing a 3-wallpaper shuffle playlist, All Displays default, Built-in Retina Display, and customized Studio Display"
                 />
               </div>
@@ -673,7 +670,7 @@
                     />
                   </svg>
                   <span>Star on GitHub</span>
-                  <span class="star-count-pill" data-star-count hidden></span>
+                  <span class="star-count-pill" data-star-count hidden><span data-star-count-value></span><span class="sr-only" data-star-count-unit> stars</span></span>
                 </a>
                 <a
                   class="text-link"
@@ -685,8 +682,8 @@
               </div>
             </div>
 
-            <div class="homebrew-preview" aria-label="Coming to Homebrew command">
-              <p class="homebrew-preview-eyebrow">Coming to Homebrew</p>
+            <aside class="homebrew-preview" aria-labelledby="homebrew-preview-heading">
+              <p class="homebrew-preview-eyebrow" id="homebrew-preview-heading">Coming to Homebrew</p>
               <div class="code-box homebrew-code-box">
                 <code>brew install --cask maskerade</code>
               </div>
@@ -694,15 +691,17 @@
                 The cask formula and release pipeline are ready to ship as soon as the repo reaches
                 75 stars.
               </p>
-              <blockquote class="maker-note">
-                <p>
-                  "I built Maskerade because I wanted a calmer MacBook screen without the notch or
-                  stray wallpaper edges breaking focus. If it makes your desk feel a little nicer
-                  too, a star on GitHub goes a long way."
-                </p>
-                <footer>tsndr · creator of Maskerade</footer>
-              </blockquote>
-            </div>
+              <figure class="maker-note">
+                <blockquote>
+                  <p>
+                    "I built Maskerade because I wanted a calmer MacBook screen without the notch or
+                    stray wallpaper edges breaking focus. If it makes your desk feel a little nicer
+                    too, a star on GitHub goes a long way."
+                  </p>
+                </blockquote>
+                <figcaption>tsndr · creator of Maskerade</figcaption>
+              </figure>
+            </aside>
           </article>
 
           <details class="source-details">
@@ -713,12 +712,12 @@
                 same folder as the DMG and verify its integrity:
               </p>
               <div class="code-box">
-                <code data-checksum-code>shasum -a 256 -c Maskerade-1.0.0.dmg.sha256</code>
+                <code data-checksum-code>shasum -a 256 -c -- Maskerade-&lt;version&gt;.dmg.sha256</code>
                 <button
                   type="button"
                   class="copy-btn"
                   data-checksum-copy
-                  data-copy-text="shasum -a 256 -c Maskerade-1.0.0.dmg.sha256"
+                  data-copy-text="shasum -a 256 -c -- Maskerade-&lt;version&gt;.dmg.sha256"
                   aria-label="Copy SHA-256 verification command"
                 >
                   Copy
@@ -765,7 +764,7 @@
       <div class="container footer-inner">
         <div class="footer-brand">
           <span class="brand-name">Maskerade</span>
-          <span class="footer-sep" aria-hidden="true">·</span>
+          <span aria-hidden="true">·</span>
           <span>Free &amp; open source · macOS 26.0+ · Swift 6</span>
         </div>
         <nav class="footer-links" aria-label="Footer">
@@ -776,5 +775,6 @@
         </nav>
       </div>
     </footer>
+    <div class="sr-only" role="status" aria-live="polite" aria-atomic="true" data-live-status></div>
   </body>
 </html>

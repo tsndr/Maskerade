@@ -84,6 +84,7 @@ func parseArguments() -> Config {
     var iconSize = 112.0
     var textSize = 13.0
     var icons: [IconPlacement] = []
+    var seenIcons = Set<String>()
 
     let args = CommandLine.arguments
     var index = 1
@@ -103,7 +104,9 @@ func parseArguments() -> Config {
             backgroundRelativePath = args[index]
         case "--output":
             index += 1
-            guard index < args.count else { die("--output requires a value", code: 2) }
+            guard index < args.count, !args[index].isEmpty else {
+                die("--output requires a non-empty value", code: 2)
+            }
             outputPath = args[index]
         case "--window-bounds":
             index += 1
@@ -111,20 +114,24 @@ func parseArguments() -> Config {
             windowBounds = parseWindowBounds(args[index])
         case "--icon-size":
             index += 1
-            guard index < args.count, let v = Double(args[index]), v > 0 else {
-                die("--icon-size requires a positive number", code: 2)
+            guard index < args.count, let v = Double(args[index]), v.isFinite, v > 0 else {
+                die("--icon-size requires a finite positive number", code: 2)
             }
             iconSize = v
         case "--text-size":
             index += 1
-            guard index < args.count, let v = Double(args[index]), v > 0 else {
-                die("--text-size requires a positive number", code: 2)
+            guard index < args.count, let v = Double(args[index]), v.isFinite, v > 0 else {
+                die("--text-size requires a finite positive number", code: 2)
             }
             textSize = v
         case "--icon":
             index += 1
             guard index < args.count else { die("--icon requires a value", code: 2) }
-            icons.append(parseIconPlacement(args[index]))
+            let placement = parseIconPlacement(args[index])
+            guard seenIcons.insert(placement.name.lowercased()).inserted else {
+                die("duplicate --icon name '\(placement.name)'", code: 2)
+            }
+            icons.append(placement)
         case "-h", "--help":
             usage()
             exit(0)
@@ -138,8 +145,15 @@ func parseArguments() -> Config {
     guard let volumeName, !volumeName.isEmpty else { die("--volume-name is required", code: 2) }
     guard let backgroundRelativePath, !backgroundRelativePath.isEmpty else { die("--background is required", code: 2) }
 
-    let normalizedBg = backgroundRelativePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-    guard !normalizedBg.isEmpty else { die("--background must be a non-empty relative path", code: 2) }
+    guard !backgroundRelativePath.hasPrefix("/") else {
+        die("--background must be a relative path", code: 2)
+    }
+    let bgSegments = backgroundRelativePath.split(separator: "/", omittingEmptySubsequences: false)
+    guard !bgSegments.isEmpty,
+          bgSegments.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else {
+        die("--background must not contain empty, '.', or '..' segments: '\(backgroundRelativePath)'", code: 2)
+    }
+    let normalizedBg = bgSegments.map(String.init).joined(separator: "/")
 
     let resolvedMount = URL(fileURLWithPath: mountPoint).standardizedFileURL.path
     let resolvedOutput = outputPath ?? URL(fileURLWithPath: resolvedMount).appendingPathComponent(".DS_Store").path
@@ -176,7 +190,9 @@ extension Data {
 
     mutating func appendFourCC(_ code: String) {
         let bytes = Array(code.utf8)
-        precondition(bytes.count == 4, "FourCC must be exactly 4 ASCII bytes: \(code)")
+        guard bytes.count == 4 else {
+            die("FourCC must be exactly 4 ASCII bytes: \(code)")
+        }
         append(contentsOf: bytes)
     }
 
@@ -374,9 +390,11 @@ struct DSRecord {
     }
 
     static func lessThan(_ lhs: DSRecord, _ rhs: DSRecord) -> Bool {
-        let cmp = lhs.filename.caseInsensitiveCompare(rhs.filename)
-        if cmp != .orderedSame {
-            return cmp == .orderedAscending
+        // .DS_Store orders B-tree keys by lowercased UTF-16 code units, then 4-byte ASCII type.
+        let lUnits = lhs.filename.lowercased().utf16
+        let rUnits = rhs.filename.lowercased().utf16
+        if !lUnits.elementsEqual(rUnits) {
+            return lUnits.lexicographicallyPrecedes(rUnits)
         }
         return lhs.type.utf8.lexicographicallyPrecedes(rhs.type.utf8)
     }
@@ -401,16 +419,20 @@ final class BuddyAllocator {
     @discardableResult
     func allocate(size: Int, reserveSlotAt slot: Int? = nil) -> Int {
         var order = Self.minOrder
-        while (1 << order) < size {
+        while order < Self.maxOrder && (1 << order) < size {
             order += 1
         }
-        precondition(order < Self.maxOrder, "block size too large: \(size)")
+        guard order < Self.maxOrder else {
+            die("block size too large: \(size)")
+        }
 
         var foundOrder = order
         while foundOrder < Self.maxOrder && freeLists[foundOrder].isEmpty {
             foundOrder += 1
         }
-        precondition(foundOrder < Self.maxOrder, "buddy allocator out of space")
+        guard foundOrder < Self.maxOrder else {
+            die("buddy allocator out of space")
+        }
 
         let address = freeLists[foundOrder].removeFirst()
         while foundOrder > order {
@@ -438,7 +460,9 @@ final class BuddyAllocator {
 
     func writeBlock(_ id: Int, contents: Data) {
         let blockSize = 1 << Int(blocks[id].order)
-        precondition(contents.count <= blockSize, "contents (\(contents.count)) exceed block \(id) size (\(blockSize))")
+        guard contents.count <= blockSize else {
+            die("contents (\(contents.count)) exceed block \(id) size (\(blockSize))")
+        }
         var padded = contents
         if padded.count < blockSize {
             padded.append(contentsOf: repeatElement(UInt8(0), count: blockSize - padded.count))
@@ -447,11 +471,13 @@ final class BuddyAllocator {
     }
 
     func encodeFile(tocName: String, tocBlockID: Int, rootSlot: Int, headerHint: UInt32) -> Data {
-        // Build root block payload first to determine its required power-of-2 size.
         let paddedCount = ((blocks.count + 255) / 256) * 256
         // Root block contains header (8), offset table (paddedCount * 4), TOC (4 + 1 + name + 4),
-        // plus 32 free-list buckets. Allocate root block before serializing final free lists.
-        let estimatedRootSize = 8 + paddedCount * 4 + 4 + 1 + tocName.utf8.count + 4 + 32 * 16
+        // plus 32 free-list buckets. Allocating the root block can split at most (maxOrder - minOrder)
+        // buddy blocks, adding at most 1 UInt32 per order.
+        let freeListBytes = freeLists.reduce(0) { $0 + 4 + $1.count * 4 }
+        let maxSplitSlack = (Self.maxOrder - Self.minOrder) * 4
+        let estimatedRootSize = 8 + paddedCount * 4 + 4 + 1 + tocName.utf8.count + 4 + freeListBytes + maxSplitSlack
         allocate(size: max(2048, estimatedRootSize), reserveSlotAt: rootSlot)
 
         var root = Data()
@@ -539,17 +565,41 @@ func buildDSStore(records: [DSRecord]) -> Data {
         var current: [Data] = []
         var currentSize = 8
 
-        for rec in encodedRecords {
-            precondition(8 + rec.count <= pageSize, "single DS_Store record exceeds page size (\(rec.count) bytes)")
+        for (idx, rec) in encodedRecords.enumerated() {
+            guard 8 + rec.count <= pageSize else {
+                die("single DS_Store record exceeds page size (\(rec.count) bytes)")
+            }
             if !current.isEmpty && currentSize + rec.count > pageSize {
-                leafPages.append(current)
-                separators.append(rec)
-                current = []
-                currentSize = 8
+                if idx < encodedRecords.count - 1 {
+                    leafPages.append(current)
+                    separators.append(rec)
+                    current = []
+                    currentSize = 8
+                } else if current.count >= 2 {
+                    let sep = current.removeLast()
+                    leafPages.append(current)
+                    separators.append(sep)
+                    current = [rec]
+                    currentSize = 8 + rec.count
+                } else if !leafPages.isEmpty && leafPages[leafPages.count - 1].count >= 2 {
+                    // Rotate one record right across the previous separator to avoid an empty rightmost leaf.
+                    let borrowed = leafPages[leafPages.count - 1].removeLast()
+                    let prevSep = separators.removeLast()
+                    separators.append(borrowed)
+                    leafPages.append([prevSep])
+                    separators.append(current[0])
+                    current = [rec]
+                    currentSize = 8 + rec.count
+                } else {
+                    die("cannot split \(encodedRecords.count) DS_Store records into non-empty B-tree pages")
+                }
             } else {
                 current.append(rec)
                 currentSize += rec.count
             }
+        }
+        guard !current.isEmpty else {
+            die("B-tree splitter produced empty rightmost leaf page")
         }
         leafPages.append(current)
 
@@ -574,7 +624,9 @@ func buildDSStore(records: [DSRecord]) -> Data {
             internalNode.appendBE(UInt32(leafIDs[idx]))
             internalNode.append(sep)
         }
-        precondition(internalNode.count <= pageSize, "internal B-tree root exceeds page size")
+        guard internalNode.count <= pageSize else {
+            die("internal B-tree root exceeds page size (\(internalNode.count) bytes)")
+        }
         allocator.writeBlock(internalID, contents: internalNode)
 
         rootNodeID = internalID

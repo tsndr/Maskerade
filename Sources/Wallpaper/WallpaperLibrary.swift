@@ -9,6 +9,17 @@ enum ShuffleInterval: String, Codable, CaseIterable, Equatable, Hashable, Sendab
     case onWake
     case onLogin
 
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let rawValue = try container.decode(String.self)
+        if let parsed = ShuffleInterval(rawValue: rawValue) {
+            self = parsed
+        } else {
+            Log.wallpaper.warning("Unknown ShuffleInterval '\(rawValue, privacy: .public)', defaulting to every30Minutes")
+            self = .every30Minutes
+        }
+    }
+
     var displayName: String {
         switch self {
         case .every5Minutes:
@@ -88,6 +99,17 @@ enum ShuffleOrder: String, Codable, CaseIterable, Equatable, Hashable, Sendable 
     case random
     case sequential
 
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let rawValue = try container.decode(String.self)
+        if let parsed = ShuffleOrder(rawValue: rawValue) {
+            self = parsed
+        } else {
+            Log.wallpaper.warning("Unknown ShuffleOrder '\(rawValue, privacy: .public)', defaulting to random")
+            self = .random
+        }
+    }
+
     var displayName: String {
         switch self {
         case .random:
@@ -112,6 +134,7 @@ struct ShuffleSettings: Codable, Equatable, Hashable, Sendable {
 }
 
 struct WallpaperPlaylist: Codable, Equatable, Hashable, Sendable {
+    static let defaultMaxPlaylistAssets = 200
     static let empty = WallpaperPlaylist(assetIDs: [], shuffle: ShuffleSettings())
 
     var assetIDs: [String]
@@ -122,6 +145,18 @@ struct WallpaperPlaylist: Codable, Equatable, Hashable, Sendable {
         self.shuffle = shuffle
     }
 
+    private enum CodingKeys: String, CodingKey {
+        case assetIDs
+        case shuffle
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let rawIDs = try container.decode([String].self, forKey: .assetIDs)
+        self.assetIDs = Self.deduplicated(rawIDs)
+        self.shuffle = try container.decodeIfPresent(ShuffleSettings.self, forKey: .shuffle) ?? ShuffleSettings()
+    }
+
     var isEmpty: Bool {
         assetIDs.isEmpty
     }
@@ -130,7 +165,7 @@ struct WallpaperPlaylist: Codable, Equatable, Hashable, Sendable {
         assetIDs.count > 1
     }
 
-    mutating func appendAssetIDs(_ newIDs: [String], maxCount: Int = SourceStore.defaultMaxPlaylistAssets) {
+    mutating func appendAssetIDs(_ newIDs: [String], maxCount: Int = WallpaperPlaylist.defaultMaxPlaylistAssets) {
         var seen = Set(assetIDs)
         for id in newIDs where !id.isEmpty && seen.insert(id).inserted {
             guard assetIDs.count < maxCount else { break }
@@ -142,11 +177,15 @@ struct WallpaperPlaylist: Codable, Equatable, Hashable, Sendable {
         assetIDs.removeAll { $0 == id }
     }
 
-    private static func deduplicated(_ ids: [String]) -> [String] {
+    private static func deduplicated(
+        _ ids: [String],
+        maxCount: Int = WallpaperPlaylist.defaultMaxPlaylistAssets
+    ) -> [String] {
         var seen: Set<String> = []
         var result: [String] = []
-        result.reserveCapacity(ids.count)
+        result.reserveCapacity(min(ids.count, maxCount))
         for id in ids where !id.isEmpty && seen.insert(id).inserted {
+            guard result.count < maxCount else { break }
             result.append(id)
         }
         return result
@@ -177,6 +216,22 @@ struct WallpaperLibrary: Codable, Equatable, Sendable {
         self.assets = assets
         self.defaultPlaylist = defaultPlaylist
         self.displayOverrides = displayOverrides.filter { !$0.value.isEmpty }
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion
+        case assets
+        case defaultPlaylist
+        case displayOverrides
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.schemaVersion = try container.decode(Int.self, forKey: .schemaVersion)
+        self.assets = try container.decode([String: SourceWallpaper].self, forKey: .assets)
+        self.defaultPlaylist = try container.decode(WallpaperPlaylist.self, forKey: .defaultPlaylist)
+        let rawOverrides = try container.decode([String: WallpaperPlaylist].self, forKey: .displayOverrides)
+        self.displayOverrides = rawOverrides.filter { !$0.value.isEmpty }
     }
 
     var isEmpty: Bool {

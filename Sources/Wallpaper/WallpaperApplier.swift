@@ -46,30 +46,80 @@ extension WallpaperApplying {
     }
 }
 
-private actor WallpaperApplySerializer {
-    private var isRunning = false
-    private var waiters: [CheckedContinuation<Void, Never>] = []
+actor WallpaperApplySerializer {
+    private struct Waiter {
+        let id: UUID
+        let continuation: CheckedContinuation<Void, Error>
+    }
 
-    func run<T: Sendable>(_ operation: @Sendable () async throws -> T) async rethrows -> T {
+    private var isRunning = false
+    private var waiters: [Waiter] = []
+
+    var waiterCount: Int {
+        waiters.count
+    }
+
+    func run<T: Sendable>(_ operation: @Sendable () async throws -> T) async throws -> T {
+        try Task.checkCancellation()
+
         if isRunning {
-            await withCheckedContinuation { continuation in
-                waiters.append(continuation)
+            let waiterID = UUID()
+            try await withTaskCancellationHandler {
+                try await self.waitTurn(id: waiterID)
+            } onCancel: {
+                Task { await self.cancelWaiter(id: waiterID) }
             }
+        } else {
+            isRunning = true
         }
-        isRunning = true
+
         defer {
-            if !waiters.isEmpty {
-                let next = waiters.removeFirst()
-                next.resume()
-            } else {
-                isRunning = false
-            }
+            releaseLock()
         }
+
+        try Task.checkCancellation()
         return try await operation()
+    }
+
+    private func waitTurn(id: UUID) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            if Task.isCancelled {
+                continuation.resume(throwing: CancellationError())
+                return
+            }
+            if !isRunning {
+                isRunning = true
+                continuation.resume()
+                return
+            }
+            waiters.append(Waiter(id: id, continuation: continuation))
+        }
+    }
+
+    private func cancelWaiter(id: UUID) {
+        guard let index = waiters.firstIndex(where: { $0.id == id }) else { return }
+        let waiter = waiters.remove(at: index)
+        waiter.continuation.resume(throwing: CancellationError())
+    }
+
+    private func releaseLock() {
+        if !waiters.isEmpty {
+            let next = waiters.removeFirst()
+            next.continuation.resume()
+        } else {
+            isRunning = false
+        }
     }
 }
 
 struct WallpaperApplier: WallpaperApplying, Sendable {
+    @MainActor
+    private static let defaultDisplayInspector: any DisplayInspecting = DisplayInspector()
+
+    static var reloadHopDirectory: URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("MaskeradeReload", isDirectory: true)
+    }
+
     let indexPlistStore: IndexPlistStore
     let wallpaperCacheDirectory: URL
 
@@ -97,7 +147,7 @@ struct WallpaperApplier: WallpaperApplying, Sendable {
         if let wallpaperCacheDirectory {
             self.wallpaperCacheDirectory = wallpaperCacheDirectory
         } else {
-            self.wallpaperCacheDirectory = URL(fileURLWithPath: NSHomeDirectory())
+            self.wallpaperCacheDirectory = FileManager.default.homeDirectoryForCurrentUser
                 .appendingPathComponent(
                     "Library/Containers/com.apple.wallpaper.agent/Data/Library/Caches/com.apple.wallpaper.caches",
                     isDirectory: true
@@ -121,19 +171,26 @@ struct WallpaperApplier: WallpaperApplying, Sendable {
         let clearCacheFn = clearCache ?? Self.clearWallpaperAgentCache
         let restartAgentFn = restartAgent ?? Self.restartWallpaperAgent
 
-        let storeResult: Result<IndexPlistApplyOutcome, Error> = await serializer.run {
-            await Task.detached(priority: .userInitiated) {
-                do {
-                    let outcome = try store.apply(assignments: assignments, force: force)
-                    if outcome == .updated {
-                        clearCacheFn(cacheDir)
-                        await restartAgentFn()
+        let storeResult: Result<IndexPlistApplyOutcome, Error>
+        do {
+            storeResult = try await serializer.run {
+                await Task.detached(priority: .userInitiated) {
+                    do {
+                        let outcome = try store.apply(assignments: assignments, force: force)
+                        if outcome == .updated {
+                            clearCacheFn(cacheDir)
+                            await restartAgentFn()
+                        }
+                        return .success(outcome)
+                    } catch {
+                        return .failure(error)
                     }
-                    return .success(outcome)
-                } catch {
-                    return .failure(error)
-                }
-            }.value
+                }.value
+            }
+        } catch is CancellationError {
+            return .alreadyInSync
+        } catch {
+            storeResult = .failure(error)
         }
 
         switch storeResult {
@@ -163,7 +220,7 @@ struct WallpaperApplier: WallpaperApplying, Sendable {
         assignments: [String: DisplayWallpaperAssignment],
         force: Bool
     ) -> Set<String> {
-        let inspector: any DisplayInspecting = displayInspector ?? DisplayInspector()
+        let inspector = displayInspector ?? Self.defaultDisplayInspector
         let matchedScreens = inspector.screens(for: Set(assignments.keys))
         var displaysNeedingIndexSync: Set<String> = []
 
@@ -173,7 +230,7 @@ struct WallpaperApplier: WallpaperApplying, Sendable {
 
             switch assignment {
             case let .single(targetURL):
-                let alreadyMatches = Self.fileURLsMatch(currentURL, targetURL)
+                let alreadyMatches = Self.urlMatchesAny(currentURL, in: [targetURL])
                 if force || !alreadyMatches {
                     try? applyToScreen(
                         targetURL,
@@ -185,7 +242,7 @@ struct WallpaperApplier: WallpaperApplying, Sendable {
 
             case let .shuffle(urls, _):
                 guard let fallbackTarget = urls.first else { continue }
-                let matchesAnyInSet = urls.contains { Self.fileURLsMatch(currentURL, $0) }
+                let matchesAnyInSet = Self.urlMatchesAny(currentURL, in: urls)
                 if !matchesAnyInSet {
                     // Newly created Space inherited an unmasked wallpaper: mask immediately and
                     // ask the coordinator to sync the new Space entry into Index.plist.
@@ -213,7 +270,7 @@ struct WallpaperApplier: WallpaperApplying, Sendable {
     @MainActor
     @discardableResult
     func applyActiveSpace(assignments: [String: URL], force: Bool) -> Set<String> {
-        let inspector: any DisplayInspecting = displayInspector ?? DisplayInspector()
+        let inspector = displayInspector ?? Self.defaultDisplayInspector
         let matchedScreens = inspector.screens(for: Set(assignments.keys))
         var failedDisplayUUIDs: Set<String> = []
 
@@ -270,54 +327,66 @@ struct WallpaperApplier: WallpaperApplying, Sendable {
             try NSWorkspace.shared.setDesktopImageURL(url, for: targetScreen, options: opts)
         }
 
+        var hopURLToCleanup: URL?
         if forceReload {
             let matchesCurrent = currentURLMatchesTarget
-                ?? Self.fileURLsMatch(currentDesktopImageURL(for: screen), imageURL)
-            if matchesCurrent {
-                let hopURL = Self.makeReloadHopURL(for: imageURL)
-                defer { try? FileManager.default.removeItem(at: hopURL) }
-                try? apply(hopURL, screen, options)
+                ?? Self.urlMatchesAny(currentDesktopImageURL(for: screen), in: [imageURL])
+            if matchesCurrent, let hopURL = Self.makeReloadHopURL(for: imageURL) {
+                do {
+                    try apply(hopURL, screen, options)
+                    hopURLToCleanup = hopURL
+                } catch {
+                    try? FileManager.default.removeItem(at: hopURL)
+                }
             }
         }
 
         try apply(imageURL, screen, options)
+        if let hopURLToCleanup {
+            try? FileManager.default.removeItem(at: hopURLToCleanup)
+        }
     }
 
-    private static func fileURLsMatch(_ lhs: URL?, _ rhs: URL) -> Bool {
-        guard let lhs else { return false }
-        if lhs == rhs || lhs.standardizedFileURL == rhs.standardizedFileURL {
+    private static func urlMatchesAny(_ currentURL: URL?, in targets: [URL]) -> Bool {
+        guard let currentURL, !targets.isEmpty else { return false }
+        let currentStandardized = currentURL.standardizedFileURL
+        if targets.contains(where: { $0 == currentURL || $0.standardizedFileURL == currentStandardized }) {
             return true
         }
-        return lhs.resolvingSymlinksInPath().standardizedFileURL
-            == rhs.resolvingSymlinksInPath().standardizedFileURL
+        // Only resolve symlinks on disk when fast standardized path comparison disagrees.
+        let currentCanonical = FileSystem.canonicalFileURL(currentURL)
+        return targets.contains { FileSystem.canonicalFileURL($0) == currentCanonical }
     }
 
-    private static func makeReloadHopURL(for targetURL: URL) -> URL {
+    private static func makeReloadHopURL(for targetURL: URL) -> URL? {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: targetURL.path) else {
+            return nil
+        }
+
+        let reloadDir = reloadHopDirectory
+        do {
+            try fm.createDirectory(at: reloadDir, withIntermediateDirectories: true)
+        } catch {
+            Log.wallpaper.warning("Failed to create reload hop directory: \(error.localizedDescription, privacy: .public)")
+            return nil
+        }
+
         let ext = targetURL.pathExtension
         let suffix = ext.isEmpty ? "" : ".\(ext)"
-        let fileName = ".reload-\(UUID().uuidString)\(suffix)"
-        let fm = FileManager.default
-        let targetExists = fm.fileExists(atPath: targetURL.path)
+        let fileName = "reload-\(UUID().uuidString)\(suffix)"
+        let hopURL = reloadDir.appendingPathComponent(fileName, isDirectory: false)
 
-        let parentCandidate = targetURL
-            .deletingLastPathComponent()
-            .appendingPathComponent(fileName, isDirectory: false)
-        if targetExists {
-            if (try? fm.linkItem(at: targetURL, to: parentCandidate)) != nil {
-                return parentCandidate
-            }
-            if (try? fm.createSymbolicLink(at: parentCandidate, withDestinationURL: targetURL)) != nil {
-                return parentCandidate
-            }
+        if (try? fm.linkItem(at: targetURL, to: hopURL)) != nil {
+            return hopURL
         }
-
-        let tempCandidate = fm.temporaryDirectory.appendingPathComponent(fileName, isDirectory: false)
-        if targetExists,
-           (try? fm.linkItem(at: targetURL, to: tempCandidate)) == nil
-        {
-            try? fm.createSymbolicLink(at: tempCandidate, withDestinationURL: targetURL)
+        if (try? fm.copyItem(at: targetURL, to: hopURL)) != nil {
+            return hopURL
         }
-        return tempCandidate
+        if (try? fm.createSymbolicLink(at: hopURL, withDestinationURL: targetURL)) != nil {
+            return hopURL
+        }
+        return nil
     }
 
     private static func clearWallpaperAgentCache(at cacheDirectory: URL) {
@@ -335,35 +404,35 @@ struct WallpaperApplier: WallpaperApplying, Sendable {
 
     private static func restartWallpaperAgent() async {
         let uid = getuid()
-        let launchctlStatus = await runProcess(
-            executablePath: "/bin/launchctl",
-            arguments: ["kickstart", "-k", "gui/\(uid)/com.apple.wallpaper.agent"]
-        )
-        if launchctlStatus == 0 {
-            return
+        do {
+            let result = try await ProcessRunner.run(
+                executablePath: "/bin/launchctl",
+                arguments: ["kickstart", "-k", "gui/\(uid)/com.apple.wallpaper.agent"],
+                timeout: 8
+            )
+            if result.terminationStatus == 0 {
+                return
+            }
+            Log.wallpaper.warning(
+                "launchctl kickstart exited with status \(result.terminationStatus): \(result.stderrString, privacy: .public)"
+            )
+        } catch {
+            Log.wallpaper.warning("launchctl kickstart failed: \(error.localizedDescription, privacy: .public)")
         }
-        _ = await runProcess(
-            executablePath: "/usr/bin/killall",
-            arguments: ["-u", NSUserName(), "WallpaperAgent"]
-        )
-    }
 
-    private static func runProcess(executablePath: String, arguments: [String]) async -> Int32? {
-        await withCheckedContinuation { continuation in
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: executablePath)
-            process.arguments = arguments
-            process.standardOutput = FileHandle.nullDevice
-            process.standardError = FileHandle.nullDevice
-            process.terminationHandler = { finished in
-                continuation.resume(returning: finished.terminationStatus)
+        do {
+            let fallback = try await ProcessRunner.run(
+                executablePath: "/usr/bin/killall",
+                arguments: ["-u", NSUserName(), "WallpaperAgent"],
+                timeout: 8
+            )
+            if fallback.terminationStatus != 0 {
+                Log.wallpaper.warning(
+                    "killall WallpaperAgent exited with status \(fallback.terminationStatus): \(fallback.stderrString, privacy: .public)"
+                )
             }
-            do {
-                try process.run()
-            } catch {
-                process.terminationHandler = nil
-                continuation.resume(returning: nil)
-            }
+        } catch {
+            Log.wallpaper.error("killall WallpaperAgent failed: \(error.localizedDescription, privacy: .public)")
         }
     }
 }

@@ -1,33 +1,40 @@
+import { getCacheStorage } from "./lib/github-client.js";
 import { clampComparisonPosition, resolveTheme } from "./lib/preview-model.js";
 import {
-  RELEASES_API_URL,
   RELEASE_FETCH_TIMEOUT_MS,
+  fetchLatestRelease,
   formatReleasePresentation,
-  readCachedRelease,
-  resolveLatestRelease,
-  writeCachedRelease,
+  isSafeDmgAssetName,
 } from "./lib/release-resolver.js";
-import {
-  REPO_API_URL,
-  formatHomebrewStarProgress,
-  readCachedRepoStats,
-  resolveRepoStats,
-  writeCachedRepoStats,
-} from "./lib/repo-stats.js";
+import { fetchRepoStats, formatHomebrewStarProgress } from "./lib/repo-stats.js";
 
 const THEME_STORAGE_KEY = "maskerade-theme";
-const SAFE_ASSET_FILENAME_RE = /^[A-Za-z0-9._-]+$/;
 const VALID_HERO_BACKDROPS = new Set(["twilight", "daylight", "solar"]);
 
-const state = {
-  splitPercent: 52,
-};
+function getLocalStorageFallback(win) {
+  try {
+    if (win && "localStorage" in win) {
+      return win.localStorage;
+    }
+  } catch {
+    return null;
+  }
+  try {
+    return typeof localStorage !== "undefined" ? localStorage : null;
+  } catch {
+    return null;
+  }
+}
 
-export function initThemeSwitcher() {
-  const toggleButton = document.querySelector("[data-theme-toggle]");
+export function initThemeSwitcher(deps = {}) {
+  const doc = deps.document ?? document;
+  const win = deps.window ?? window;
+  const storage =
+    deps.storage !== undefined ? deps.storage : getLocalStorageFallback(win);
+  const toggleButton = doc.querySelector("[data-theme-toggle]");
   const mediaQuery =
-    typeof window !== "undefined" && typeof window.matchMedia === "function"
-      ? window.matchMedia("(prefers-color-scheme: dark)")
+    win && typeof win.matchMedia === "function"
+      ? win.matchMedia("(prefers-color-scheme: dark)")
       : { matches: true, addEventListener: null };
 
   function applyTheme(preference, persist) {
@@ -36,8 +43,8 @@ export function initThemeSwitcher() {
         ? preference
         : "auto";
     const resolved = resolveTheme(validPref, Boolean(mediaQuery.matches));
-    document.documentElement.dataset.themePref = validPref;
-    document.documentElement.dataset.theme = resolved;
+    doc.documentElement.dataset.themePref = validPref;
+    doc.documentElement.dataset.theme = resolved;
 
     if (toggleButton) {
       const nextLabel = resolved === "dark" ? "Switch to light mode" : "Switch to dark mode";
@@ -45,12 +52,12 @@ export function initThemeSwitcher() {
       toggleButton.setAttribute("title", nextLabel);
     }
 
-    if (persist) {
+    if (persist && storage) {
       try {
         if (validPref === "auto") {
-          localStorage.removeItem(THEME_STORAGE_KEY);
+          storage.removeItem(THEME_STORAGE_KEY);
         } else {
-          localStorage.setItem(THEME_STORAGE_KEY, validPref);
+          storage.setItem(THEME_STORAGE_KEY, validPref);
         }
       } catch {
         // Ignore storage errors in restricted browsing contexts.
@@ -58,11 +65,11 @@ export function initThemeSwitcher() {
     }
   }
 
-  applyTheme(document.documentElement.dataset.themePref || "auto", false);
+  applyTheme(doc.documentElement.dataset.themePref || "auto", false);
 
   if (toggleButton) {
     toggleButton.addEventListener("click", () => {
-      const current = document.documentElement.dataset.theme === "light" ? "light" : "dark";
+      const current = doc.documentElement.dataset.theme === "light" ? "light" : "dark";
       const nextTheme = current === "dark" ? "light" : "dark";
       const systemTheme = mediaQuery.matches ? "dark" : "light";
       applyTheme(nextTheme === systemTheme ? "auto" : nextTheme, true);
@@ -71,27 +78,48 @@ export function initThemeSwitcher() {
 
   if (typeof mediaQuery.addEventListener === "function") {
     mediaQuery.addEventListener("change", () => {
-      if ((document.documentElement.dataset.themePref || "auto") === "auto") {
+      if ((doc.documentElement.dataset.themePref || "auto") === "auto") {
         applyTheme("auto", false);
       }
     });
   }
 }
 
-export function initBeforeAfterSlider() {
-  const hero = document.getElementById("top");
-  const frame = document.getElementById("compare-frame");
-  const slider = document.getElementById("compare-slider");
-  const leftBadge = document.getElementById("compare-badge-left");
-  const rightBadge = document.getElementById("compare-badge-right");
-  const backdropButtons = Array.from(document.querySelectorAll("[data-hero-backdrop]"));
+export function initBeforeAfterSlider(deps = {}) {
+  const doc = deps.document ?? document;
+  const win = deps.window ?? window;
+  const requestFrame =
+    deps.requestAnimationFrame !== undefined
+      ? deps.requestAnimationFrame
+      : typeof win?.requestAnimationFrame === "function"
+        ? win.requestAnimationFrame.bind(win)
+        : null;
+  const cancelFrame =
+    deps.cancelAnimationFrame !== undefined
+      ? deps.cancelAnimationFrame
+      : typeof win?.cancelAnimationFrame === "function"
+        ? win.cancelAnimationFrame.bind(win)
+        : null;
+
+  const hero = doc.getElementById("top");
+  const frame = doc.getElementById("compare-frame");
+  const slider = doc.getElementById("compare-slider");
+  const leftBadge = doc.getElementById("compare-badge-left");
+  const rightBadge = doc.getElementById("compare-badge-right");
+  const backdropButtons = Array.from(doc.querySelectorAll("[data-hero-backdrop]"));
   if (!frame || !slider) {
     return;
   }
 
+  let splitPercent = 52;
+  let activePointerId = null;
+  let frameRect = null;
+  let pendingClientX = null;
+  let rafId = null;
+
   function setPosition(percent) {
     const clamped = clampComparisonPosition(percent);
-    state.splitPercent = clamped;
+    splitPercent = clamped;
     const rounded = Math.round(clamped);
     frame.style.setProperty("--split", `${clamped.toFixed(2)}%`);
     slider.setAttribute("aria-valuenow", String(rounded));
@@ -107,26 +135,53 @@ export function initBeforeAfterSlider() {
     }
   }
 
-  function updateFromClientX(clientX) {
-    const rect = frame.getBoundingClientRect();
-    if (rect.width <= 0) {
+  function applyClientX(clientX) {
+    const rect = frameRect || frame.getBoundingClientRect();
+    if (!rect || rect.width <= 0) {
       return;
     }
     const percent = ((clientX - rect.left) / rect.width) * 100;
     setPosition(percent);
   }
 
-  let activePointerId = null;
+  function scheduleClientX(clientX) {
+    if (typeof requestFrame !== "function") {
+      applyClientX(clientX);
+      return;
+    }
+    pendingClientX = clientX;
+    if (rafId !== null) {
+      return;
+    }
+    rafId = requestFrame(() => {
+      rafId = null;
+      const nextClientX = pendingClientX;
+      pendingClientX = null;
+      if (nextClientX !== null) {
+        applyClientX(nextClientX);
+      }
+    });
+  }
 
   function setDragging(isDragging) {
-    document.documentElement.classList.toggle("is-compare-dragging", isDragging);
+    doc.documentElement.classList.toggle("is-compare-dragging", isDragging);
   }
 
   function endDrag() {
     if (activePointerId === null) {
       return;
     }
+    if (rafId !== null && typeof cancelFrame === "function") {
+      cancelFrame(rafId);
+      rafId = null;
+    }
+    if (pendingClientX !== null) {
+      const finalClientX = pendingClientX;
+      pendingClientX = null;
+      applyClientX(finalClientX);
+    }
     activePointerId = null;
+    frameRect = null;
     setDragging(false);
   }
 
@@ -138,6 +193,7 @@ export function initBeforeAfterSlider() {
       event.preventDefault();
     }
     activePointerId = event.pointerId;
+    frameRect = frame.getBoundingClientRect();
     // Apply drag cursor class before pointer capture so the capturing element inherits ew-resize.
     setDragging(true);
     if (typeof frame.setPointerCapture === "function") {
@@ -147,14 +203,14 @@ export function initBeforeAfterSlider() {
         // Ignore synthetic or non-capturable pointer events.
       }
     }
-    updateFromClientX(event.clientX);
+    applyClientX(event.clientX);
   });
 
   frame.addEventListener("pointermove", (event) => {
     if (activePointerId !== event.pointerId) {
       return;
     }
-    updateFromClientX(event.clientX);
+    scheduleClientX(event.clientX);
   });
 
   function stopDrag(event) {
@@ -166,16 +222,27 @@ export function initBeforeAfterSlider() {
   frame.addEventListener("pointerup", stopDrag);
   frame.addEventListener("pointercancel", stopDrag);
   frame.addEventListener("lostpointercapture", stopDrag);
-  window.addEventListener("blur", endDrag);
+  if (win && typeof win.addEventListener === "function") {
+    win.addEventListener("blur", endDrag);
+    win.addEventListener("resize", () => {
+      frameRect = activePointerId !== null ? frame.getBoundingClientRect() : null;
+    });
+  }
 
   slider.addEventListener("keydown", (event) => {
     const step = event.shiftKey ? 10 : 3;
-    if (event.key === "ArrowLeft") {
+    if (event.key === "ArrowLeft" || event.key === "ArrowDown") {
       event.preventDefault();
-      setPosition(state.splitPercent - step);
-    } else if (event.key === "ArrowRight") {
+      setPosition(splitPercent - step);
+    } else if (event.key === "ArrowRight" || event.key === "ArrowUp") {
       event.preventDefault();
-      setPosition(state.splitPercent + step);
+      setPosition(splitPercent + step);
+    } else if (event.key === "PageDown") {
+      event.preventDefault();
+      setPosition(splitPercent - 10);
+    } else if (event.key === "PageUp") {
+      event.preventDefault();
+      setPosition(splitPercent + 10);
     } else if (event.key === "Home") {
       event.preventDefault();
       setPosition(0);
@@ -201,11 +268,30 @@ export function initBeforeAfterSlider() {
     });
   }
 
-  setPosition(state.splitPercent);
+  setPosition(splitPercent);
 }
 
-function initCopyButtons() {
-  const buttons = Array.from(document.querySelectorAll("[data-copy-text]"));
+export function initCopyButtons(deps = {}) {
+  const doc = deps.document ?? document;
+  const nav = deps.navigator !== undefined ? deps.navigator : typeof navigator !== "undefined" ? navigator : null;
+  const setTimer = deps.setTimeout ?? ((fn, ms) => window.setTimeout(fn, ms));
+  const clearTimer = deps.clearTimeout ?? ((id) => window.clearTimeout(id));
+  const liveRegion =
+    deps.liveRegion !== undefined
+      ? deps.liveRegion
+      : typeof doc.querySelector === "function"
+        ? doc.querySelector("[data-live-status]")
+        : null;
+
+  function announce(message) {
+    if (!liveRegion) {
+      return;
+    }
+    liveRegion.textContent = "";
+    liveRegion.textContent = message;
+  }
+
+  const buttons = Array.from(doc.querySelectorAll("[data-copy-text]"));
   for (const button of buttons) {
     const originalLabel = button.textContent || "Copy";
     let resetTimer = null;
@@ -216,25 +302,27 @@ function initCopyButtons() {
         return;
       }
       if (resetTimer !== null) {
-        window.clearTimeout(resetTimer);
+        clearTimer(resetTimer);
       }
       const canCopy =
-        typeof navigator !== "undefined" &&
-        navigator.clipboard &&
-        typeof navigator.clipboard.writeText === "function";
+        nav && nav.clipboard && typeof nav.clipboard.writeText === "function";
       if (!canCopy) {
         button.textContent = "Unavailable";
+        button.classList.remove("is-copied");
+        announce("Clipboard unavailable");
       } else {
         try {
-          await navigator.clipboard.writeText(text);
+          await nav.clipboard.writeText(text);
           button.textContent = "Copied";
           button.classList.add("is-copied");
+          announce("Copied to clipboard");
         } catch {
           button.textContent = "Failed";
           button.classList.remove("is-copied");
+          announce("Copy failed");
         }
       }
-      resetTimer = window.setTimeout(() => {
+      resetTimer = setTimer(() => {
         button.textContent = originalLabel;
         button.classList.remove("is-copied");
         resetTimer = null;
@@ -243,22 +331,24 @@ function initCopyButtons() {
   }
 }
 
-function getSessionStorage() {
-  try {
-    return window.sessionStorage;
-  } catch {
-    return null;
-  }
-}
+export async function initLatestRelease(deps = {}) {
+  const doc = deps.document ?? document;
+  const win = deps.window ?? (typeof window !== "undefined" ? window : null);
+  const storage = deps.storage !== undefined ? deps.storage : getCacheStorage(win);
+  const fetchImpl = deps.fetch ?? globalThis.fetch;
+  const now = deps.now ?? (() => Date.now());
+  const setTimer = deps.setTimeout ?? globalThis.setTimeout;
+  const clearTimer = deps.clearTimeout ?? globalThis.clearTimeout;
+  const AbortControllerImpl = deps.AbortController ?? globalThis.AbortController;
+  const timeoutMs = deps.timeoutMs ?? RELEASE_FETCH_TIMEOUT_MS;
 
-async function initLatestRelease() {
-  const downloadLinks = Array.from(document.querySelectorAll("[data-download-link]"));
-  const versionBadges = Array.from(document.querySelectorAll("[data-release-version]"));
-  const installDownloadText = document.getElementById("install-download-text");
-  const releaseMeta = document.getElementById("release-meta");
-  const releaseNotesLink = document.querySelector("[data-release-notes-link]");
-  const checksumCode = document.querySelector("[data-checksum-code]");
-  const checksumCopyBtn = document.querySelector("[data-checksum-copy]");
+  const downloadLinks = Array.from(doc.querySelectorAll("[data-download-link]"));
+  const versionBadges = Array.from(doc.querySelectorAll("[data-release-version]"));
+  const installDownloadText = doc.getElementById("install-download-text");
+  const releaseMeta = doc.getElementById("release-meta");
+  const releaseNotesLink = doc.querySelector("[data-release-notes-link]");
+  const checksumCode = doc.querySelector("[data-checksum-code]");
+  const checksumCopyBtn = doc.querySelector("[data-checksum-copy]");
 
   function applyRelease(release) {
     for (const link of downloadLinks) {
@@ -287,8 +377,8 @@ async function initLatestRelease() {
       releaseMeta.textContent = presentation.metaText;
     }
 
-    if (release.assetName && SAFE_ASSET_FILENAME_RE.test(release.assetName)) {
-      const checksumCmd = `shasum -a 256 -c ${release.assetName}.sha256`;
+    if (isSafeDmgAssetName(release.assetName)) {
+      const checksumCmd = `shasum -a 256 -c -- ${release.assetName}.sha256`;
       if (checksumCode) {
         checksumCode.textContent = checksumCmd;
       }
@@ -298,52 +388,41 @@ async function initLatestRelease() {
     }
   }
 
-  const storage = getSessionStorage();
-  const cached = readCachedRelease(storage);
-  if (cached) {
-    applyRelease(cached);
-    return;
-  }
+  const release = await fetchLatestRelease({
+    storage,
+    now,
+    fetchImpl,
+    setTimeoutImpl: setTimer,
+    clearTimeoutImpl: clearTimer,
+    AbortControllerImpl,
+    timeoutMs,
+  });
 
-  const controller = typeof AbortController === "function" ? new AbortController() : null;
-  const timeoutId = controller
-    ? window.setTimeout(() => controller.abort(), RELEASE_FETCH_TIMEOUT_MS)
-    : null;
-
-  try {
-    const fetchOptions = {
-      headers: { Accept: "application/vnd.github+json" },
-    };
-    if (controller) {
-      fetchOptions.signal = controller.signal;
-    }
-
-    const response = await fetch(RELEASES_API_URL, fetchOptions);
-    if (!response.ok) {
-      return;
-    }
-    const payload = await response.json();
-    const release = resolveLatestRelease(payload);
-    if (release.version) {
-      writeCachedRelease(storage, payload);
-    }
+  if (release && (release.version !== null || release.isDirectDownload)) {
     applyRelease(release);
-  } catch {
-    // Keep static GitHub Releases fallback URL on network, timeout, or rate-limit errors.
-  } finally {
-    if (timeoutId !== null) {
-      window.clearTimeout(timeoutId);
-    }
+    return release;
   }
+
+  return null;
 }
 
-async function initRepoStars() {
-  const starCountBadges = Array.from(document.querySelectorAll("[data-star-count]"));
-  const homebrewBadge = document.querySelector("[data-homebrew-badge]");
-  const homebrewProgressWrap = document.querySelector("[data-homebrew-progress]");
-  const homebrewProgressBar = document.querySelector("[data-homebrew-progressbar]");
-  const homebrewFill = document.querySelector("[data-homebrew-fill]");
-  const homebrewProgressText = document.querySelector("[data-homebrew-progress-text]");
+export async function initRepoStars(deps = {}) {
+  const doc = deps.document ?? document;
+  const win = deps.window ?? (typeof window !== "undefined" ? window : null);
+  const storage = deps.storage !== undefined ? deps.storage : getCacheStorage(win);
+  const fetchImpl = deps.fetch ?? globalThis.fetch;
+  const now = deps.now ?? (() => Date.now());
+  const setTimer = deps.setTimeout ?? globalThis.setTimeout;
+  const clearTimer = deps.clearTimeout ?? globalThis.clearTimeout;
+  const AbortControllerImpl = deps.AbortController ?? globalThis.AbortController;
+  const timeoutMs = deps.timeoutMs ?? RELEASE_FETCH_TIMEOUT_MS;
+
+  const starCountBadges = Array.from(doc.querySelectorAll("[data-star-count]"));
+  const homebrewBadge = doc.querySelector("[data-homebrew-badge]");
+  const homebrewProgressWrap = doc.querySelector("[data-homebrew-progress]");
+  const homebrewProgressBar = doc.querySelector("[data-homebrew-progressbar]");
+  const homebrewFill = doc.querySelector("[data-homebrew-fill]");
+  const homebrewProgressText = doc.querySelector("[data-homebrew-progress-text]");
 
   function applyStats(stats) {
     const progress = formatHomebrewStarProgress(stats.stars);
@@ -353,8 +432,24 @@ async function initRepoStars() {
 
     if (progress.stars > 0) {
       const formattedCount = progress.stars.toLocaleString("en-US");
+      const unitLabel = progress.stars === 1 ? " star" : " stars";
       for (const badge of starCountBadges) {
-        badge.textContent = formattedCount;
+        const valueEl =
+          typeof badge.querySelector === "function"
+            ? badge.querySelector("[data-star-count-value]")
+            : null;
+        const unitEl =
+          typeof badge.querySelector === "function"
+            ? badge.querySelector("[data-star-count-unit]")
+            : null;
+        if (valueEl) {
+          valueEl.textContent = formattedCount;
+          if (unitEl) {
+            unitEl.textContent = unitLabel;
+          }
+        } else {
+          badge.textContent = formattedCount;
+        }
         badge.hidden = false;
       }
     }
@@ -374,7 +469,8 @@ async function initRepoStars() {
     }
 
     if (homebrewFill) {
-      homebrewFill.style.setProperty("--progress", `${progress.percent}%`);
+      const scale = Math.max(0, Math.min(1, progress.percent / 100));
+      homebrewFill.style.setProperty("--progress-scale", String(scale));
     }
 
     if (homebrewProgressText) {
@@ -386,43 +482,22 @@ async function initRepoStars() {
     }
   }
 
-  const storage = getSessionStorage();
-  const cached = readCachedRepoStats(storage);
-  if (cached) {
-    applyStats(cached);
-    return;
+  const stats = await fetchRepoStats({
+    storage,
+    now,
+    fetchImpl,
+    setTimeoutImpl: setTimer,
+    clearTimeoutImpl: clearTimer,
+    AbortControllerImpl,
+    timeoutMs,
+  });
+
+  if (stats) {
+    applyStats(stats);
+    return stats;
   }
 
-  const controller = typeof AbortController === "function" ? new AbortController() : null;
-  const timeoutId = controller
-    ? window.setTimeout(() => controller.abort(), RELEASE_FETCH_TIMEOUT_MS)
-    : null;
-
-  try {
-    const fetchOptions = {
-      headers: { Accept: "application/vnd.github+json" },
-    };
-    if (controller) {
-      fetchOptions.signal = controller.signal;
-    }
-
-    const response = await fetch(REPO_API_URL, fetchOptions);
-    if (!response.ok) {
-      return;
-    }
-    const payload = await response.json();
-    const stats = resolveRepoStats(payload);
-    if (stats) {
-      writeCachedRepoStats(storage, payload);
-      applyStats(stats);
-    }
-  } catch {
-    // Keep static Homebrew goal copy on network, timeout, or rate-limit errors.
-  } finally {
-    if (timeoutId !== null) {
-      window.clearTimeout(timeoutId);
-    }
-  }
+  return null;
 }
 
 if (typeof document !== "undefined" && typeof window !== "undefined") {

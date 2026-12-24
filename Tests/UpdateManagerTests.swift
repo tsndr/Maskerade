@@ -28,10 +28,11 @@ private final class MockClock: @unchecked Sendable {
 private final class MockUpdateFetcher: UpdateFetching, Sendable {
     private struct State: Sendable {
         var fetchCount = 0
+        var downloadCount = 0
         var result: Result<UpdateManifest, Error>
-        var downloadResult: Result<URL, Error>
+        var downloadResults: [Result<URL, Error>]
         var fetchDelay: Duration?
-        var downloadDelay: Duration?
+        var downloadDelays: [Duration?]
     }
 
     private let state: OSAllocatedUnfairLock<State>
@@ -43,7 +44,8 @@ private final class MockUpdateFetcher: UpdateFetching, Sendable {
         self.state = OSAllocatedUnfairLock(
             initialState: State(
                 result: .success(manifest),
-                downloadResult: .success(downloadURL)
+                downloadResults: [.success(downloadURL)],
+                downloadDelays: []
             )
         )
     }
@@ -52,18 +54,29 @@ private final class MockUpdateFetcher: UpdateFetching, Sendable {
         state.withLock { $0.fetchCount }
     }
 
+    var downloadCount: Int {
+        state.withLock { $0.downloadCount }
+    }
+
     func setResult(_ result: Result<UpdateManifest, Error>) {
         state.withLock { $0.result = result }
     }
 
     func setDownloadResult(_ result: Result<URL, Error>) {
-        state.withLock { $0.downloadResult = result }
+        state.withLock { $0.downloadResults = [result] }
+    }
+
+    func setDownloadSequence(results: [Result<URL, Error>], delays: [Duration?]) {
+        state.withLock {
+            $0.downloadResults = results
+            $0.downloadDelays = delays
+        }
     }
 
     func setDelays(fetch: Duration? = nil, download: Duration? = nil) {
         state.withLock {
             $0.fetchDelay = fetch
-            $0.downloadDelay = download
+            $0.downloadDelays = download.map { [$0] } ?? []
         }
     }
 
@@ -82,7 +95,13 @@ private final class MockUpdateFetcher: UpdateFetching, Sendable {
         from url: URL,
         onProgress: @Sendable @escaping (Double?) -> Void
     ) async throws -> URL {
-        let (result, delay) = state.withLock { ($0.downloadResult, $0.downloadDelay) }
+        let (result, delay) = state.withLock { state -> (Result<URL, Error>, Duration?) in
+            let idx = state.downloadCount
+            state.downloadCount += 1
+            let res = idx < state.downloadResults.count ? state.downloadResults[idx] : state.downloadResults.last!
+            let del = idx < state.downloadDelays.count ? state.downloadDelays[idx] : state.downloadDelays.last ?? nil
+            return (res, del)
+        }
         onProgress(0.5)
         if let delay {
             try await Task.sleep(for: delay)
@@ -116,6 +135,8 @@ private final class MockUpdateVerifier: UpdateVerifying, Sendable {
     }
 
     func verifySHA256(fileURL: URL, expectedHex: String) throws {}
+
+    func verifyDMGSignature(at dmgURL: URL, expectedIdentity: UpdateIdentity) throws {}
 
     func verifyAppBundle(
         at appURL: URL,
@@ -162,7 +183,7 @@ private final class MockUpdateInstaller: UpdateInstalling, Sendable {
         state.withLock { $0.installability }
     }
 
-    func pruneStaleStagingDirectories() {
+    func pruneStaleStagingDirectories() async {
         state.withLock { $0.pruneCount += 1 }
     }
 
@@ -171,7 +192,7 @@ private final class MockUpdateInstaller: UpdateInstalling, Sendable {
         manifest: UpdateManifest,
         current: AppVersionInfo,
         expectedIdentity: UpdateIdentity
-    ) throws -> StagedUpdate {
+    ) async throws -> StagedUpdate {
         let error = state.withLock { state -> Error? in
             state.stageCount += 1
             return state.stageError
@@ -234,6 +255,7 @@ final class UpdateManagerTests: XCTestCase {
 
         manager.start()
         try await waitUntil { fetcher.fetchCount == 1 && manager.state == .available(manifest) }
+        XCTAssertEqual(installer.pruneCount, 1)
 
         // Opening popover 30 minutes later must not re-check.
         clock.advance(by: 30 * 60)
@@ -283,6 +305,87 @@ final class UpdateManagerTests: XCTestCase {
         try await waitUntil { fetcher.fetchCount == 2 }
     }
 
+    func testDailyCheckLoopRunsDeterministicallyAndDoesNotSpin() async throws {
+        let manifest = makeManifest(version: "1.2.0", build: 20)
+        let fetcher = MockUpdateFetcher(manifest: manifest)
+        let clock = MockClock()
+        let sleepDurations = OSAllocatedUnfairLock(initialState: [Int64]())
+
+        let manager = UpdateManager(
+            fetcher: fetcher,
+            verifier: MockUpdateVerifier(),
+            installer: MockUpdateInstaller(),
+            currentVersionProvider: { AppVersionInfo(version: SemanticVersion(major: 1, minor: 0, patch: 0), build: 10) },
+            autoUpdateEnabledProvider: { true },
+            isManagedByHomebrewProvider: { false },
+            osVersionProvider: { OperatingSystemVersion(majorVersion: 26, minorVersion: 0, patchVersion: 0) },
+            now: { clock.now },
+            userDefaults: defaults,
+            sleep: { duration in
+                let seconds = duration.components.seconds
+                let count = sleepDurations.withLock { list -> Int in
+                    list.append(seconds)
+                    return list.count
+                }
+                if count <= 2 {
+                    clock.advance(by: TimeInterval(seconds))
+                    await Task.yield()
+                } else {
+                    throw CancellationError()
+                }
+            },
+            dailyInterval: 3600
+        )
+        defer { manager.stop() }
+
+        manager.start()
+        try await waitUntil { fetcher.fetchCount == 3 }
+
+        let recorded = sleepDurations.withLock { $0 }
+        XCTAssertGreaterThanOrEqual(recorded.count, 2)
+        XCTAssertEqual(recorded[0], 3600)
+        XCTAssertEqual(recorded[1], 3600)
+    }
+
+    func testFailedCheckDoesNotPersistLastCheckDateAndUsesShortBackoff() async throws {
+        let manifest = makeManifest(version: "1.2.0", build: 20)
+        let fetcher = MockUpdateFetcher(manifest: manifest)
+        fetcher.setResult(.failure(MockUpdateError(message: "Offline")))
+        let clock = MockClock()
+
+        let manager = UpdateManager(
+            fetcher: fetcher,
+            verifier: MockUpdateVerifier(),
+            installer: MockUpdateInstaller(),
+            currentVersionProvider: { AppVersionInfo(version: SemanticVersion(major: 1, minor: 0, patch: 0), build: 10) },
+            autoUpdateEnabledProvider: { true },
+            isManagedByHomebrewProvider: { false },
+            osVersionProvider: { OperatingSystemVersion(majorVersion: 26, minorVersion: 0, patchVersion: 0) },
+            now: { clock.now },
+            userDefaults: defaults,
+            sleep: { _ in try await Task.sleep(for: .seconds(3600)) },
+            failureBackoffInterval: 600
+        )
+        defer { manager.stop() }
+
+        manager.start()
+        try await waitUntil { fetcher.fetchCount == 1 }
+        XCTAssertNil(defaults.object(forKey: UpdateManager.lastCheckDateKey))
+
+        // Within failure backoff (2 min < 10 min): must not retry yet.
+        clock.advance(by: 120)
+        manager.checkIfInvokedIntervalElapsed()
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(fetcher.fetchCount, 1)
+
+        // After failure backoff (10+ min total): retries and persists lastCheckDate on success.
+        fetcher.setResult(.success(manifest))
+        clock.advance(by: 480)
+        manager.checkIfInvokedIntervalElapsed()
+        try await waitUntil { fetcher.fetchCount == 2 && manager.state == .available(manifest) }
+        XCTAssertNotNil(defaults.object(forKey: UpdateManager.lastCheckDateKey))
+    }
+
     func testSkipsChecksOnPlaceholderUnsignedOrLocalInstallBuilds() async throws {
         XCTAssertFalse(UpdateManager.isAutoUpdateEnabled())
 
@@ -295,6 +398,7 @@ final class UpdateManagerTests: XCTestCase {
             installer: MockUpdateInstaller(),
             currentVersionProvider: { AppVersionInfo(version: SemanticVersion(major: 1, minor: 0, patch: 0), build: 10) },
             autoUpdateEnabledProvider: { false },
+            isManagedByHomebrewProvider: { false },
             userDefaults: defaults,
             sleep: { _ in try await Task.sleep(for: .seconds(3600)) }
         )
@@ -356,10 +460,11 @@ final class UpdateManagerTests: XCTestCase {
         XCTAssertEqual(unsignedFetcher.fetchCount, 0)
     }
 
-    func testDismissSnoozesCurrentVersionButSurfacesNewerVersion() async throws {
-        let v120 = makeManifest(version: "1.2.0", build: 20)
+    func testDismissSnoozesExactBuildButSurfacesHotfixOrNewerVersion() async throws {
+        let v120b20 = makeManifest(version: "1.2.0", build: 20)
+        let v120b21 = makeManifest(version: "1.2.0", build: 21)
         let v130 = makeManifest(version: "1.3.0", build: 25)
-        let fetcher = MockUpdateFetcher(manifest: v120)
+        let fetcher = MockUpdateFetcher(manifest: v120b20)
         let clock = MockClock()
 
         let manager = UpdateManager(
@@ -377,19 +482,51 @@ final class UpdateManagerTests: XCTestCase {
         defer { manager.stop() }
 
         await manager.performCheckNow()
-        XCTAssertEqual(manager.state, .available(v120))
+        XCTAssertEqual(manager.state, .available(v120b20))
 
         manager.dismissAvailableUpdate()
         XCTAssertEqual(manager.state, .idle)
 
-        // Same version stays dismissed in this session.
+        // Same version and build stays dismissed in this session.
         await manager.performCheckNow()
+        XCTAssertEqual(manager.state, .idle)
+
+        // Build-number hotfix for the same semantic version surfaces immediately.
+        fetcher.setResult(.success(v120b21))
+        await manager.performCheckNow()
+        XCTAssertEqual(manager.state, .available(v120b21))
+
+        manager.dismissAvailableUpdate()
         XCTAssertEqual(manager.state, .idle)
 
         // Newer version surfaces immediately.
         fetcher.setResult(.success(v130))
         await manager.performCheckNow()
         XCTAssertEqual(manager.state, .available(v130))
+    }
+
+    func testPerformCheckNowClearsAvailableStateWhenNoLongerEligible() async {
+        let newerManifest = makeManifest(version: "1.2.0", build: 20)
+        let sameManifest = makeManifest(version: "1.0.0", build: 10)
+        let fetcher = MockUpdateFetcher(manifest: newerManifest)
+
+        let manager = UpdateManager(
+            fetcher: fetcher,
+            verifier: MockUpdateVerifier(),
+            installer: MockUpdateInstaller(),
+            currentVersionProvider: { AppVersionInfo(version: SemanticVersion(major: 1, minor: 0, patch: 0), build: 10) },
+            autoUpdateEnabledProvider: { true },
+            isManagedByHomebrewProvider: { false },
+            osVersionProvider: { OperatingSystemVersion(majorVersion: 26, minorVersion: 0, patchVersion: 0) },
+            userDefaults: defaults
+        )
+
+        await manager.performCheckNow()
+        XCTAssertEqual(manager.state, .available(newerManifest))
+
+        fetcher.setResult(.success(sameManifest))
+        await manager.performCheckNow()
+        XCTAssertEqual(manager.state, .idle)
     }
 
     func testBackgroundCheckFailureIsSilent() async {
@@ -416,6 +553,7 @@ final class UpdateManagerTests: XCTestCase {
         let manifest = makeManifest(version: "1.2.0", build: 20)
         let downloadedDMG = FileManager.default.temporaryDirectory.appendingPathComponent("test-\(UUID().uuidString).dmg")
         try Data("dmg".utf8).write(to: downloadedDMG)
+        defer { try? FileManager.default.removeItem(at: downloadedDMG) }
 
         let fetcher = MockUpdateFetcher(manifest: manifest, downloadURL: downloadedDMG)
         let installer = MockUpdateInstaller()
@@ -442,6 +580,93 @@ final class UpdateManagerTests: XCTestCase {
         XCTAssertEqual(installer.stageCount, 1)
         XCTAssertEqual(installer.launchCount, 1)
         XCTAssertFalse(FileManager.default.fileExists(atPath: downloadedDMG.path))
+    }
+
+    func testInstallStageFailureTransitionsToFailedAndCleansUpTempDMG() async throws {
+        let manifest = makeManifest(version: "1.2.0", build: 20)
+        let downloadedDMG = FileManager.default.temporaryDirectory.appendingPathComponent("stage-fail-\(UUID().uuidString).dmg")
+        try Data("dmg".utf8).write(to: downloadedDMG)
+        defer { try? FileManager.default.removeItem(at: downloadedDMG) }
+
+        let fetcher = MockUpdateFetcher(manifest: manifest, downloadURL: downloadedDMG)
+        let installer = MockUpdateInstaller()
+        installer.setStageError(UpdateInstallerError.mountFailed("corrupt image"))
+
+        let manager = UpdateManager(
+            fetcher: fetcher,
+            verifier: MockUpdateVerifier(),
+            installer: installer,
+            currentVersionProvider: { AppVersionInfo(version: SemanticVersion(major: 1, minor: 0, patch: 0), build: 10) },
+            autoUpdateEnabledProvider: { true },
+            isManagedByHomebrewProvider: { false },
+            osVersionProvider: { OperatingSystemVersion(majorVersion: 26, minorVersion: 0, patchVersion: 0) },
+            userDefaults: defaults
+        )
+
+        await manager.performCheckNow()
+        manager.installAvailableUpdate()
+
+        try await waitUntil {
+            if case .failed = manager.state { return true }
+            return false
+        }
+
+        XCTAssertEqual(
+            manager.state,
+            .failed(
+                message: UpdateInstallerError.mountFailed("corrupt image").localizedDescription,
+                fallbackURL: manifest.releaseNotesURL
+            )
+        )
+        XCTAssertFalse(FileManager.default.fileExists(atPath: downloadedDMG.path))
+    }
+
+    func testCancelThenRestartInstallRaceCompletesSecondInstallCleanly() async throws {
+        let manifest = makeManifest(version: "1.2.0", build: 20)
+        let firstDMG = FileManager.default.temporaryDirectory.appendingPathComponent("race-1-\(UUID().uuidString).dmg")
+        let secondDMG = FileManager.default.temporaryDirectory.appendingPathComponent("race-2-\(UUID().uuidString).dmg")
+        try Data("dmg1".utf8).write(to: firstDMG)
+        try Data("dmg2".utf8).write(to: secondDMG)
+        defer {
+            try? FileManager.default.removeItem(at: firstDMG)
+            try? FileManager.default.removeItem(at: secondDMG)
+        }
+
+        let fetcher = MockUpdateFetcher(manifest: manifest, downloadURL: firstDMG)
+        fetcher.setDownloadSequence(
+            results: [.success(firstDMG), .success(secondDMG)],
+            delays: [.seconds(5), .milliseconds(30)]
+        )
+
+        let installer = MockUpdateInstaller()
+        var terminated = false
+
+        let manager = UpdateManager(
+            fetcher: fetcher,
+            verifier: MockUpdateVerifier(),
+            installer: installer,
+            currentVersionProvider: { AppVersionInfo(version: SemanticVersion(major: 1, minor: 0, patch: 0), build: 10) },
+            autoUpdateEnabledProvider: { true },
+            isManagedByHomebrewProvider: { false },
+            osVersionProvider: { OperatingSystemVersion(majorVersion: 26, minorVersion: 0, patchVersion: 0) },
+            userDefaults: defaults,
+            terminateApp: { terminated = true }
+        )
+
+        await manager.performCheckNow()
+
+        // Start install #1, wait until download #1 is in flight, cancel, and immediately restart install #2.
+        manager.installAvailableUpdate()
+        try await waitUntil { fetcher.downloadCount == 1 }
+        manager.cancelInstall()
+        XCTAssertEqual(manager.state, .available(manifest))
+
+        manager.installAvailableUpdate()
+        try await waitUntil { terminated }
+
+        XCTAssertEqual(installer.stageCount, 1)
+        XCTAssertEqual(installer.launchCount, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: secondDMG.path))
     }
 
     func testInstallFallsBackWhenNotInstallableOrCancelled() async throws {
@@ -488,6 +713,7 @@ final class UpdateManagerTests: XCTestCase {
         let manifest = makeManifest(version: "1.2.0", build: 20)
         let downloadedDMG = FileManager.default.temporaryDirectory.appendingPathComponent("cache-test-\(UUID().uuidString).dmg")
         try Data("dmg".utf8).write(to: downloadedDMG)
+        defer { try? FileManager.default.removeItem(at: downloadedDMG) }
 
         let fetcher = MockUpdateFetcher(manifest: manifest, downloadURL: downloadedDMG)
         let verifier = MockUpdateVerifier()
@@ -501,6 +727,7 @@ final class UpdateManagerTests: XCTestCase {
             installer: installer,
             currentVersionProvider: { AppVersionInfo(version: SemanticVersion(major: 1, minor: 0, patch: 0), build: 10) },
             autoUpdateEnabledProvider: { true },
+            isManagedByHomebrewProvider: { false },
             osVersionProvider: { OperatingSystemVersion(majorVersion: 26, minorVersion: 0, patchVersion: 0) },
             now: { clock.now },
             userDefaults: defaults,
@@ -532,7 +759,37 @@ final class UpdateManagerTests: XCTestCase {
         XCTAssertEqual(verifier.identityCheckCount, 1)
     }
 
-    func testIsManagedByHomebrewCaskDetection() throws {
+    func testIsAutoUpdateEnabledReadsInfoPlistValues() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("bundle-flag-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+
+        func makeTestBundle(name: String, flagValue: Any?) throws -> Bundle {
+            let bundleURL = root.appendingPathComponent("\(name).bundle", isDirectory: true)
+            let contentsURL = bundleURL.appendingPathComponent("Contents", isDirectory: true)
+            try fm.createDirectory(at: contentsURL, withIntermediateDirectories: true)
+            var plist: [String: Any] = [
+                "CFBundleIdentifier": "dev.tsndr.maskerade.test.\(name)",
+                "CFBundleInfoDictionaryVersion": "6.0",
+            ]
+            if let flagValue {
+                plist[UpdateManager.autoUpdateEnabledInfoKey] = flagValue
+            }
+            let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+            try data.write(to: contentsURL.appendingPathComponent("Info.plist"))
+            return try XCTUnwrap(Bundle(url: bundleURL))
+        }
+
+        XCTAssertTrue(UpdateManager.isAutoUpdateEnabled(in: try makeTestBundle(name: "boolTrue", flagValue: true)))
+        XCTAssertFalse(UpdateManager.isAutoUpdateEnabled(in: try makeTestBundle(name: "boolFalse", flagValue: false)))
+        XCTAssertTrue(UpdateManager.isAutoUpdateEnabled(in: try makeTestBundle(name: "strYes", flagValue: "YES")))
+        XCTAssertTrue(UpdateManager.isAutoUpdateEnabled(in: try makeTestBundle(name: "strTrue", flagValue: " true ")))
+        XCTAssertTrue(UpdateManager.isAutoUpdateEnabled(in: try makeTestBundle(name: "strOne", flagValue: "1")))
+        XCTAssertFalse(UpdateManager.isAutoUpdateEnabled(in: try makeTestBundle(name: "strNo", flagValue: "NO")))
+        XCTAssertFalse(UpdateManager.isAutoUpdateEnabled(in: try makeTestBundle(name: "missing", flagValue: nil)))
+    }
+
+    func testIsManagedByHomebrewCaskDetectionIncludingCustomAppdirSymlink() throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent("homebrew-detect-\(UUID().uuidString)", isDirectory: true)
         defer { try? fm.removeItem(at: root) }
@@ -582,6 +839,23 @@ final class UpdateManagerTests: XCTestCase {
         XCTAssertFalse(
             UpdateManager.isManagedByHomebrewCask(
                 appBundleURL: desktopApp,
+                caskroomDirectories: [caskroom],
+                homeDirectoryURL: fakeHome
+            )
+        )
+
+        // Custom --appdir install symlinked from Caskroom/<version>/Maskerade.app -> true.
+        let customApp = root.appendingPathComponent("CustomApps/Maskerade.app", isDirectory: true)
+        let versionDir = caskroom.appendingPathComponent("1.3.0", isDirectory: true)
+        try fm.createDirectory(at: customApp, withIntermediateDirectories: true)
+        try fm.createDirectory(at: versionDir, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(
+            at: versionDir.appendingPathComponent("Maskerade.app"),
+            withDestinationURL: customApp
+        )
+        XCTAssertTrue(
+            UpdateManager.isManagedByHomebrewCask(
+                appBundleURL: customApp,
                 caskroomDirectories: [caskroom],
                 homeDirectoryURL: fakeHome
             )

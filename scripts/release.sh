@@ -14,6 +14,13 @@ ALLOW_ADHOC=0
 SKIP_NOTARIZE=0
 SKIP_TESTS=0
 
+DMG_WINDOW_BOUNDS="200,300,600,428"
+DMG_ICON_SIZE="112"
+DMG_TEXT_SIZE="13"
+DMG_LEFT_ICON_X="165"
+DMG_RIGHT_ICON_X="435"
+DMG_ICON_Y="228"
+
 usage() {
   cat <<'EOF'
 Usage: release.sh [options]
@@ -190,9 +197,15 @@ if ! (LC_ALL=C; [[ "$BUILD_NUMBER" =~ ^[1-9][0-9]*$ ]]); then
 fi
 
 OUTPUT_DIR="$(resolve_path "$OUTPUT_DIR")"
+if [[ "$OUTPUT_DIR" == *$'\n'* || "$OUTPUT_DIR" == *$'\r'* ]]; then
+  die "invalid --output-dir (must not contain newlines)"
+fi
 
 if [[ -n "$KEYCHAIN_PATH" ]]; then
   KEYCHAIN_PATH="$(resolve_path "$KEYCHAIN_PATH")"
+  if [[ "$KEYCHAIN_PATH" == *$'"'* || "$KEYCHAIN_PATH" == *'$'* || "$KEYCHAIN_PATH" == *'`'* || "$KEYCHAIN_PATH" == *'\'* || "$KEYCHAIN_PATH" == *$'\n'* || "$KEYCHAIN_PATH" == *$'\r'* ]]; then
+    die "invalid --keychain path (must not contain quotes, dollar signs, backticks, backslashes, or newlines)"
+  fi
   [[ -f "$KEYCHAIN_PATH" ]] || die "keychain not found: $KEYCHAIN_PATH"
 fi
 
@@ -234,6 +247,8 @@ require_cmd lipo
 require_cmd codesign
 require_cmd ditto
 require_cmd hdiutil
+require_cmd plutil
+require_cmd ruby
 require_cmd shasum
 require_cmd swift
 require_cmd tiffutil
@@ -250,13 +265,14 @@ UPDATE_MANIFEST_GENERATOR="${SCRIPT_DIR}/generate-update-manifest.sh"
 if [[ "$SIGNING_MODE" == "developer-id" && "$SKIP_NOTARIZE" -ne 1 ]]; then
   require_cmd xcrun
   require_cmd spctl
-  require_cmd ruby
 fi
 
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/maskerade-release.XXXXXX")"
+MOUNT_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/maskerade-dmg-mount.XXXXXX")"
 DERIVED_DATA="${WORK_DIR}/DerivedData"
 STAGING_DIR="${WORK_DIR}/dmg-staging"
 MOUNT_DEVICE=""
+MOUNT_POINT=""
 
 detach_dmg() {
   local target="$1"
@@ -268,13 +284,29 @@ detach_dmg() {
     fi
     sleep 1
   done
-  hdiutil detach -force "$target" -quiet 2>/dev/null || true
+  hdiutil detach -force "$target" -quiet 2>/dev/null
 }
 
 cleanup() {
+  local detached=1
   if [[ -n "${MOUNT_DEVICE:-}" ]]; then
-    detach_dmg "$MOUNT_DEVICE"
+    if ! detach_dmg "$MOUNT_DEVICE"; then
+      if [[ -n "${MOUNT_POINT:-}" ]] && detach_dmg "$MOUNT_POINT"; then
+        detached=1
+      else
+        detached=0
+      fi
+    fi
     MOUNT_DEVICE=""
+    MOUNT_POINT=""
+  elif [[ -n "${MOUNT_POINT:-}" ]]; then
+    if ! detach_dmg "$MOUNT_POINT"; then
+      detached=0
+    fi
+    MOUNT_POINT=""
+  fi
+  if [[ "$detached" -eq 1 && -n "${MOUNT_ROOT:-}" && -d "$MOUNT_ROOT" ]]; then
+    rmdir "$MOUNT_ROOT" 2>/dev/null || true
   fi
   if [[ -n "${WORK_DIR:-}" && -d "$WORK_DIR" ]]; then
     rm -rf "$WORK_DIR"
@@ -317,7 +349,7 @@ if [[ "$SIGNING_MODE" == "developer-id" ]]; then
   EXPECTED_AUTO_UPDATE="YES"
   CODE_SIGN_FLAGS="--timestamp --options=runtime"
   if [[ -n "$KEYCHAIN_PATH" ]]; then
-    CODE_SIGN_FLAGS="${CODE_SIGN_FLAGS} --keychain ${KEYCHAIN_PATH}"
+    CODE_SIGN_FLAGS="${CODE_SIGN_FLAGS} --keychain \"${KEYCHAIN_PATH}\""
   fi
   BUILD_ARGS+=(
     "CODE_SIGN_IDENTITY=${DEVELOPER_ID_APPLICATION}"
@@ -356,14 +388,16 @@ fi
 ACTUAL_VERSION="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_PLIST")"
 ACTUAL_BUILD="$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP_PLIST")"
 ACTUAL_AUTO_UPDATE="$(/usr/libexec/PlistBuddy -c "Print :MaskeradeAutoUpdateEnabled" "$APP_PLIST")"
+MIN_OS="$(/usr/libexec/PlistBuddy -c "Print :LSMinimumSystemVersion" "$APP_PLIST")"
 
 [[ "$ACTUAL_VERSION" == "$VERSION" ]] || die "CFBundleShortVersionString mismatch: expected '${VERSION}', got '${ACTUAL_VERSION}'"
 [[ "$ACTUAL_BUILD" == "$BUILD_NUMBER" ]] || die "CFBundleVersion mismatch: expected '${BUILD_NUMBER}', got '${ACTUAL_BUILD}'"
 [[ "$ACTUAL_AUTO_UPDATE" == "$EXPECTED_AUTO_UPDATE" ]] || die "MaskeradeAutoUpdateEnabled mismatch: expected '${EXPECTED_AUTO_UPDATE}', got '${ACTUAL_AUTO_UPDATE}'"
+[[ -n "$MIN_OS" ]] || die "LSMinimumSystemVersion missing from built Info.plist"
 
 codesign --verify --deep --strict --verbose=2 "$APP_PATH"
 
-APP_ENTITLEMENTS="$(codesign -d --entitlements - --xml "$APP_PATH" 2>/dev/null || true)"
+APP_ENTITLEMENTS="$(codesign -d --entitlements - --xml "$APP_PATH" 2>/dev/null)"
 if printf '%s' "$APP_ENTITLEMENTS" | grep -Fq "com.apple.security.get-task-allow"; then
   die "release app contains disallowed entitlement com.apple.security.get-task-allow"
 fi
@@ -406,13 +440,14 @@ ln -s /Applications "${STAGING_DIR}/Applications"
 echo "==> Generating DMG background"
 swift -module-cache-path "${WORK_DIR}/swift-module-cache" \
   "$DMG_BG_GENERATOR" \
-  --output "${STAGING_DIR}/.background/background.tiff"
+  --output "${STAGING_DIR}/.background/background.tiff" \
+  --left-icon-x "$DMG_LEFT_ICON_X" \
+  --right-icon-x "$DMG_RIGHT_ICON_X" \
+  --icon-y "$DMG_ICON_Y"
 
 DMG_NAME="Maskerade-${VERSION}.dmg"
 DMG_PATH="${OUTPUT_DIR}/${DMG_NAME}"
 RW_DMG_PATH="${WORK_DIR}/Maskerade-${VERSION}-rw.dmg"
-MOUNT_ROOT="${WORK_DIR}/dmg-mount"
-mkdir -p "$MOUNT_ROOT"
 
 STAGING_KB="$(du -sk "$STAGING_DIR" | awk '{print $1}')"
 RW_DMG_SIZE_KB=$(( STAGING_KB + 32768 ))
@@ -427,12 +462,30 @@ hdiutil create \
   -format UDRW \
   "$RW_DMG_PATH"
 
-ATTACH_OUTPUT="$(hdiutil attach -readwrite -noverify -noautoopen -nobrowse -mountroot "$MOUNT_ROOT" "$RW_DMG_PATH")"
-MOUNT_DEVICE="$(printf '%s\n' "$ATTACH_OUTPUT" | awk -F'\t' '$3 != "" { print $1; exit }' | sed 's/[[:space:]]*$//')"
-MOUNT_POINT="$(printf '%s\n' "$ATTACH_OUTPUT" | awk -F'\t' '$3 != "" { print $3; exit }')"
+ATTACH_PLIST="${WORK_DIR}/hdiutil-attach.plist"
+hdiutil attach \
+  -readwrite \
+  -noverify \
+  -noautoopen \
+  -nobrowse \
+  -plist \
+  -mountroot "$MOUNT_ROOT" \
+  "$RW_DMG_PATH" > "$ATTACH_PLIST"
+
+ATTACH_JSON="$(plutil -convert json -o - "$ATTACH_PLIST")"
+MOUNT_DEVICE="$(printf '%s' "$ATTACH_JSON" | ruby -rjson -e '
+  doc = JSON.parse(STDIN.read)
+  ent = (doc["system-entities"] || []).find { |e| e["mount-point"] && !e["mount-point"].empty? }
+  puts ent["dev-entry"].to_s if ent
+')"
+MOUNT_POINT="$(printf '%s' "$ATTACH_JSON" | ruby -rjson -e '
+  doc = JSON.parse(STDIN.read)
+  ent = (doc["system-entities"] || []).find { |e| e["mount-point"] && !e["mount-point"].empty? }
+  puts ent["mount-point"].to_s if ent
+')"
 
 [[ -n "$MOUNT_DEVICE" && -n "$MOUNT_POINT" && -d "$MOUNT_POINT" ]] \
-  || die "failed to mount writable DMG (output: ${ATTACH_OUTPUT})"
+  || die "failed to mount writable DMG (plist: $(cat "$ATTACH_PLIST"))"
 
 chflags hidden "${MOUNT_POINT}/.background"
 
@@ -442,18 +495,25 @@ swift -module-cache-path "${WORK_DIR}/swift-module-cache" \
   --mount-point "$MOUNT_POINT" \
   --volume-name "Maskerade" \
   --background ".background/background.tiff" \
-  --window-bounds "200,300,600,428" \
-  --icon-size 112 \
-  --text-size 13 \
-  --icon "Maskerade.app:165,228" \
-  --icon "Applications:435,228"
+  --window-bounds "$DMG_WINDOW_BOUNDS" \
+  --icon-size "$DMG_ICON_SIZE" \
+  --text-size "$DMG_TEXT_SIZE" \
+  --icon "Maskerade.app:${DMG_LEFT_ICON_X},${DMG_ICON_Y}" \
+  --icon "Applications:${DMG_RIGHT_ICON_X},${DMG_ICON_Y}"
 
 [[ -f "${MOUNT_POINT}/.DS_Store" ]] || die "failed to write .DS_Store for DMG layout"
 
 rm -rf "${MOUNT_POINT}/.fseventsd" 2>/dev/null || true
 sync
-detach_dmg "$MOUNT_DEVICE"
+if ! detach_dmg "$MOUNT_DEVICE"; then
+  if [[ -n "$MOUNT_POINT" ]]; then
+    detach_dmg "$MOUNT_POINT" || die "failed to detach writable DMG"
+  else
+    die "failed to detach writable DMG"
+  fi
+fi
 MOUNT_DEVICE=""
+MOUNT_POINT=""
 
 hdiutil convert "$RW_DMG_PATH" \
   -format UDZO \
@@ -488,10 +548,6 @@ SHA256_FILE="${DMG_PATH}.sha256"
 MANIFEST_NAME="update.json"
 MANIFEST_PATH="${OUTPUT_DIR}/${MANIFEST_NAME}"
 RELEASE_ENV="${OUTPUT_DIR}/release.env"
-MIN_OS="$(read_project_setting MACOSX_DEPLOYMENT_TARGET)"
-if [[ -z "$MIN_OS" ]]; then
-  MIN_OS="26.0"
-fi
 
 printf '%s  %s\n' "$SHA256" "$DMG_NAME" > "$SHA256_FILE"
 
@@ -502,14 +558,14 @@ printf '%s  %s\n' "$SHA256" "$DMG_NAME" > "$SHA256_FILE"
   --min-os "$MIN_OS" \
   --output "$MANIFEST_PATH"
 
-cat > "$RELEASE_ENV" <<EOF
-VERSION=${VERSION}
-BUILD_NUMBER=${BUILD_NUMBER}
-DMG_NAME=${DMG_NAME}
-DMG_PATH=${DMG_PATH}
-SHA256=${SHA256}
-MANIFEST_NAME=${MANIFEST_NAME}
-MANIFEST_PATH=${MANIFEST_PATH}
-EOF
+{
+  printf 'VERSION=%s\n' "$VERSION"
+  printf 'BUILD_NUMBER=%s\n' "$BUILD_NUMBER"
+  printf 'DMG_NAME=%s\n' "$DMG_NAME"
+  printf 'DMG_PATH=%s\n' "$DMG_PATH"
+  printf 'SHA256=%s\n' "$SHA256"
+  printf 'MANIFEST_NAME=%s\n' "$MANIFEST_NAME"
+  printf 'MANIFEST_PATH=%s\n' "$MANIFEST_PATH"
+} > "$RELEASE_ENV"
 
 echo "==> Release complete: ${DMG_PATH} (sha256: ${SHA256})"

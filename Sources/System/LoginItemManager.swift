@@ -1,7 +1,7 @@
 import Foundation
 import ServiceManagement
 
-enum LoginItemError: LocalizedError, Sendable {
+enum LoginItemError: LocalizedError, Equatable, Sendable {
     case appNotInApplications
 
     var errorDescription: String? {
@@ -21,18 +21,7 @@ protocol LoginItemManaging: Sendable {
     func openSystemSettings()
 }
 
-@MainActor
-struct LoginItemManager: LoginItemManaging {
-    private let bundleURL: URL
-
-    init(bundleURL: URL = Bundle.main.bundleURL) {
-        self.bundleURL = bundleURL
-    }
-
-    var status: SMAppService.Status {
-        SMAppService.mainApp.status
-    }
-
+extension LoginItemManaging {
     var isEnabled: Bool {
         status == .enabled
     }
@@ -40,21 +29,49 @@ struct LoginItemManager: LoginItemManaging {
     var requiresApproval: Bool {
         status == .requiresApproval
     }
+}
+
+@MainActor
+struct LoginItemManager: LoginItemManaging {
+    private let bundleURL: URL
+    private let readStatus: @MainActor () -> SMAppService.Status
+    private let registerService: @MainActor () throws -> Void
+    private let unregisterService: @MainActor () throws -> Void
+    private let openSettings: @MainActor () -> Void
+
+    init(
+        bundleURL: URL = Bundle.main.bundleURL,
+        readStatus: @escaping @MainActor () -> SMAppService.Status = { SMAppService.mainApp.status },
+        registerService: @escaping @MainActor () throws -> Void = { try SMAppService.mainApp.register() },
+        unregisterService: @escaping @MainActor () throws -> Void = { try SMAppService.mainApp.unregister() },
+        openSettings: @escaping @MainActor () -> Void = { SMAppService.openSystemSettingsLoginItems() }
+    ) {
+        self.bundleURL = bundleURL
+        self.readStatus = readStatus
+        self.registerService = registerService
+        self.unregisterService = unregisterService
+        self.openSettings = openSettings
+    }
+
+    var status: SMAppService.Status {
+        readStatus()
+    }
 
     func setEnabled(_ enabled: Bool) throws {
         if enabled {
-            let path = bundleURL.path
-            if path.hasPrefix("/Volumes/") || path.contains("/AppTranslocation/") {
+            if AppPaths.isTranslocatedOrDiskImage(bundleURL: bundleURL) {
                 throw LoginItemError.appNotInApplications
             }
-            try SMAppService.mainApp.register()
+            guard status != .enabled else { return }
+            try registerService()
         } else {
-            guard status != .notRegistered else { return }
-            try SMAppService.mainApp.unregister()
+            let current = status
+            guard current == .enabled || current == .requiresApproval else { return }
+            try unregisterService()
         }
     }
 
     func openSystemSettings() {
-        SMAppService.openSystemSettingsLoginItems()
+        openSettings()
     }
 }

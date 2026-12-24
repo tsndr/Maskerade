@@ -1,8 +1,17 @@
+import {
+  DEFAULT_CACHE_TTL_MS,
+  DEFAULT_FETCH_TIMEOUT_MS,
+  DEFAULT_STALE_TTL_MS,
+  fetchGitHubResource,
+  readCacheEntry,
+  writeCacheEntry,
+} from "./github-client.js";
 import { REPO_NAME, REPO_OWNER } from "./release-resolver.js";
 
 export const REPO_API_URL = `https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}`;
-export const REPO_STATS_CACHE_KEY = "maskerade-repo-stats-v1";
-export const REPO_STATS_CACHE_TTL_MS = 10 * 60 * 1000;
+export const REPO_STATS_CACHE_KEY = "maskerade-repo-stats-v2";
+export const REPO_STATS_CACHE_TTL_MS = DEFAULT_CACHE_TTL_MS;
+export const REPO_STATS_STALE_TTL_MS = DEFAULT_STALE_TTL_MS;
 export const HOMEBREW_COMMUNITY_STARS = 75;
 export const HOMEBREW_SELF_SUBMIT_STARS = 225;
 
@@ -19,59 +28,71 @@ export function resolveRepoStats(payload) {
   return { stars };
 }
 
-export function readCachedRepoStats(storage, now = Date.now(), ttlMs = REPO_STATS_CACHE_TTL_MS) {
-  if (!storage || typeof storage.getItem !== "function") {
+export function validateCachedRepoStats(data) {
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
     return null;
   }
-
-  let raw;
-  try {
-    raw = storage.getItem(REPO_STATS_CACHE_KEY);
-  } catch {
+  const { stars } = data;
+  if (typeof stars !== "number" || !Number.isSafeInteger(stars) || stars < 0) {
     return null;
   }
-  if (!raw) {
-    return null;
-  }
-
-  let parsed;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return null;
-  }
-
-  if (
-    !parsed ||
-    typeof parsed !== "object" ||
-    typeof parsed.fetchedAt !== "number" ||
-    !Number.isFinite(parsed.fetchedAt) ||
-    now < parsed.fetchedAt ||
-    now - parsed.fetchedAt >= ttlMs
-  ) {
-    return null;
-  }
-
-  return resolveRepoStats(parsed.payload);
+  return { stars };
 }
 
-export function writeCachedRepoStats(storage, payload, now = Date.now()) {
-  if (!storage || typeof storage.setItem !== "function") {
-    return false;
-  }
+export function readCachedRepoStats(
+  storage,
+  now = Date.now(),
+  ttlMs = REPO_STATS_CACHE_TTL_MS,
+  { allowStale = false, maxStaleMs = REPO_STATS_STALE_TTL_MS } = {},
+) {
+  const entry = readCacheEntry(storage, REPO_STATS_CACHE_KEY, validateCachedRepoStats, {
+    now,
+    ttlMs,
+    maxStaleMs: allowStale ? maxStaleMs : ttlMs,
+  });
+  return entry ? entry.value : null;
+}
 
-  try {
-    storage.setItem(
-      REPO_STATS_CACHE_KEY,
-      JSON.stringify({
-        fetchedAt: now,
-        payload,
-      }),
-    );
-    return true;
-  } catch {
+export function writeCachedRepoStats(storage, statsOrPayload, now = Date.now()) {
+  if (!statsOrPayload || typeof statsOrPayload !== "object" || Array.isArray(statsOrPayload)) {
     return false;
   }
+  const sanitized =
+    "stargazers_count" in statsOrPayload
+      ? resolveRepoStats(statsOrPayload)
+      : validateCachedRepoStats(statsOrPayload);
+  if (!sanitized) {
+    return false;
+  }
+  return writeCacheEntry(storage, REPO_STATS_CACHE_KEY, sanitized, now);
+}
+
+export function fetchRepoStats({
+  storage,
+  now = () => Date.now(),
+  fetchImpl = globalThis.fetch,
+  setTimeoutImpl = globalThis.setTimeout,
+  clearTimeoutImpl = globalThis.clearTimeout,
+  AbortControllerImpl = globalThis.AbortController,
+  timeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
+  ttlMs = REPO_STATS_CACHE_TTL_MS,
+  maxStaleMs = REPO_STATS_STALE_TTL_MS,
+} = {}) {
+  return fetchGitHubResource({
+    url: REPO_API_URL,
+    cacheKey: REPO_STATS_CACHE_KEY,
+    storage,
+    validateCached: validateCachedRepoStats,
+    parseResponse: resolveRepoStats,
+    ttlMs,
+    maxStaleMs,
+    timeoutMs,
+    now,
+    fetchImpl,
+    setTimeoutImpl,
+    clearTimeoutImpl,
+    AbortControllerImpl,
+  });
 }
 
 export function formatHomebrewStarProgress(stars) {

@@ -8,7 +8,9 @@ MANIFEST_GENERATOR="${ROOT_DIR}/scripts/generate-update-manifest.sh"
 RELEASE_SCRIPT="${ROOT_DIR}/scripts/release.sh"
 BG_GENERATOR="${ROOT_DIR}/scripts/generate-dmg-background.swift"
 DSSTORE_GENERATOR="${ROOT_DIR}/scripts/generate-dmg-dsstore.swift"
+SCREENSHOT_SCRIPT="${ROOT_DIR}/scripts/generate-popover-screenshots.sh"
 PROJECT_YML="${ROOT_DIR}/project.yml"
+MAKEFILE_PATH="${ROOT_DIR}/Makefile"
 
 WITH_PACKAGING=0
 
@@ -133,10 +135,19 @@ assert_file_fixed() {
   fi
 }
 
+read_env_value() {
+  local file="$1"
+  local key="$2"
+  awk -F= -v key="$key" '$1 == key { sub(/^[^=]*=/, ""); print; exit }' "$file"
+}
+
 verify_ds_store_file() {
   local ds_store_path="$1"
   local expected_bg_path="${2:-}"
-  python3 - "$ds_store_path" "$expected_bg_path" <<'PY'
+  local min_tree_height="${3:-0}"
+  python3 - "$ds_store_path" "$expected_bg_path" "${TMP_DIR}/swift-module-cache" "$min_tree_height" <<'PY'
+import base64
+import os
 import plistlib
 import struct
 import subprocess
@@ -144,6 +155,8 @@ import sys
 
 ds_path = sys.argv[1]
 expected_bg_path = sys.argv[2]
+module_cache_path = sys.argv[3]
+min_tree_height = int(sys.argv[4])
 
 with open(ds_path, "rb") as f:
     data = f.read()
@@ -190,6 +203,8 @@ dsdb = get_block(toc["DSDB"])
 root_node, tree_height, num_records, num_nodes, page_size = struct.unpack(">IIIII", dsdb[:20])
 if page_size != 4096 or num_records < 6:
     sys.exit(f"unexpected DSDB header: records={num_records} page_size={page_size}")
+if tree_height < min_tree_height:
+    sys.exit(f"expected tree_height >= {min_tree_height}, got {tree_height}")
 
 def read_record(buf, p):
     name_len = struct.unpack(">I", buf[p:p + 4])[0]
@@ -233,18 +248,22 @@ def walk(blk_id):
     next_id, count = struct.unpack(">II", buf[:8])
     p = 8
     if next_id == 0:
+        if count == 0:
+            sys.exit(f"empty leaf page in B-tree (block {blk_id})")
         for _ in range(count):
             name, rtype, dtype, val, p = read_record(buf, p)
             records[(name, rtype)] = (dtype, val)
-            order_keys.append((name.lower(), rtype))
+            order_keys.append((name.lower().encode("utf-16-be"), rtype))
     else:
+        if count == 0:
+            sys.exit(f"empty internal page in B-tree (block {blk_id})")
         for _ in range(count):
             child_id = struct.unpack(">I", buf[p:p + 4])[0]
             p += 4
             walk(child_id)
             name, rtype, dtype, val, p = read_record(buf, p)
             records[(name, rtype)] = (dtype, val)
-            order_keys.append((name.lower(), rtype))
+            order_keys.append((name.lower().encode("utf-16-be"), rtype))
         walk(next_id)
 
 walk(root_node)
@@ -296,9 +315,13 @@ var isStale = false
 let url = try URL(resolvingBookmarkData: data, options: [.withoutUI, .withoutMounting], relativeTo: nil, bookmarkDataIsStale: &isStale)
 print(url.standardizedFileURL.path)
 """
-    import base64, os
     b64 = base64.b64encode(bytes(bookmark)).decode("ascii")
-    res = subprocess.run(["swift", "-e", resolver, b64], capture_output=True, text=True, check=True)
+    res = subprocess.run(
+        ["swift", "-module-cache-path", module_cache_path, "-e", resolver, b64],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
     resolved = os.path.realpath(res.stdout.strip())
     expected = os.path.realpath(expected_bg_path)
     assert resolved == expected, f"bookmark resolved to {resolved!r}, expected {expected!r}"
@@ -472,7 +495,35 @@ run_release_guard_tests() {
   project_version="$(read_project_version)"
   assert_eq "project.yml uses static dev placeholder MARKETING_VERSION=0.0.0" "$project_version" "0.0.0"
   assert_file_fixed "project.yml disables auto-updates by default for local builds" "$PROJECT_YML" 'MASKERADE_AUTO_UPDATE_ENABLED: "NO"'
-  assert_file_fixed "Makefile disables auto-updates for make release / make install" "${ROOT_DIR}/Makefile" 'MASKERADE_AUTO_UPDATE_ENABLED=NO'
+  assert_file_fixed "project.yml enables Hardened Runtime for Release" "$PROJECT_YML" 'ENABLE_HARDENED_RUNTIME: YES'
+  assert_file_fixed "project.yml enables DEAD_CODE_STRIPPING for Release" "$PROJECT_YML" 'DEAD_CODE_STRIPPING: YES'
+  assert_file_fixed "project.yml enables wholemodule compilation for Release" "$PROJECT_YML" 'SWIFT_COMPILATION_MODE: wholemodule'
+  assert_file_fixed "project.yml emits dwarf-with-dsym for Release" "$PROJECT_YML" 'DEBUG_INFORMATION_FORMAT: dwarf-with-dsym'
+  assert_file_fixed "project.yml enables ENABLE_STRICT_OBJC_MSGSEND for Release" "$PROJECT_YML" 'ENABLE_STRICT_OBJC_MSGSEND: YES'
+
+  assert_file_fixed "Makefile disables auto-updates for make release / make install" "$MAKEFILE_PATH" 'MASKERADE_AUTO_UPDATE_ENABLED=NO'
+  assert_file_fixed "Makefile aligns make release with ad-hoc ENABLE_HARDENED_RUNTIME=NO" "$MAKEFILE_PATH" 'ENABLE_HARDENED_RUNTIME=NO'
+  assert_file_fixed "Makefile aligns make release with CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO" "$MAKEFILE_PATH" 'CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO'
+  assert_file_fixed "Makefile targets project.pbxproj instead of xcodeproj dir" "$MAKEFILE_PATH" 'PROJECT_PBX   := $(PROJECT)/project.pbxproj'
+  local verify_release_line=""
+  local rm_installed_line=""
+  verify_release_line="$(grep -n 'codesign --verify --deep --strict "$(RELEASE_APP)"' "$MAKEFILE_PATH" | head -n 1 | cut -d: -f1 || true)"
+  rm_installed_line="$(grep -n 'rm -rf "$(INSTALLED_APP)"' "$MAKEFILE_PATH" | head -n 1 | cut -d: -f1 || true)"
+  if [[ -n "$verify_release_line" && -n "$rm_installed_line" && "$verify_release_line" -lt "$rm_installed_line" ]]; then
+    pass "Makefile verifies RELEASE_APP codesign before removing INSTALLED_APP"
+  else
+    fail "Makefile verifies RELEASE_APP codesign before removing INSTALLED_APP" \
+      "verify line=${verify_release_line:-none}, rm line=${rm_installed_line:-none}"
+  fi
+  if grep -Eq '^package:[[:space:]]+\$\(PROJECT' "$MAKEFILE_PATH"; then
+    fail "Makefile package target avoids redundant xcodegen" "package target still depends on PROJECT"
+  else
+    pass "Makefile package target avoids redundant xcodegen"
+  fi
+
+  assert_file_fixed "generate-popover-screenshots.sh keeps project.pbxproj fresh" "$SCREENSHOT_SCRIPT" 'make Maskerade.xcodeproj/project.pbxproj'
+  assert_file_fixed "generate-popover-screenshots.sh fails clearly when cwebp is missing" "$SCREENSHOT_SCRIPT" 'Error: cwebp not found'
+
   assert_file_fixed "release.sh enables auto-updates for Developer ID releases" "$RELEASE_SCRIPT" 'MASKERADE_AUTO_UPDATE_ENABLED=YES'
   assert_file_fixed "release.sh disables auto-updates for ad-hoc packages" "$RELEASE_SCRIPT" 'MASKERADE_AUTO_UPDATE_ENABLED=NO'
 
@@ -480,10 +531,24 @@ run_release_guard_tests() {
     "$RELEASE_SCRIPT" --version "1.0.0" --build-number 1 --keychain
   assert_fails "rejects nonexistent --keychain path" \
     "$RELEASE_SCRIPT" --version "1.0.0" --build-number 1 --keychain "${TMP_DIR}/missing.keychain-db" --output-dir "$guard_out" --allow-adhoc --skip-notarize --skip-tests
+  assert_fails "rejects --keychain path containing double quote" \
+    "$RELEASE_SCRIPT" --version "1.0.0" --build-number 1 --keychain "${TMP_DIR}/bad\"name.keychain-db" --output-dir "$guard_out" --allow-adhoc --skip-notarize --skip-tests
+  assert_fails "rejects --keychain path containing dollar sign" \
+    "$RELEASE_SCRIPT" --version "1.0.0" --build-number 1 --keychain "${TMP_DIR}/bad\$name.keychain-db" --output-dir "$guard_out" --allow-adhoc --skip-notarize --skip-tests
+  assert_fails "rejects --keychain path containing newline" \
+    "$RELEASE_SCRIPT" --version "1.0.0" --build-number 1 --keychain "${TMP_DIR}/bad"$'\n'"name.keychain-db" --output-dir "$guard_out" --allow-adhoc --skip-notarize --skip-tests
 
   assert_file_fixed "release.sh supports --keychain option" "$RELEASE_SCRIPT" "--keychain"
-  assert_file_fixed "release.sh passes --keychain to codesign for app signing" "$RELEASE_SCRIPT" '--keychain ${KEYCHAIN_PATH}'
+  assert_file_fixed "release.sh quotes --keychain inside OTHER_CODE_SIGN_FLAGS" "$RELEASE_SCRIPT" '--keychain \"${KEYCHAIN_PATH}\"'
   assert_file_fixed "release.sh passes --keychain to codesign for DMG signing" "$RELEASE_SCRIPT" '--keychain "$KEYCHAIN_PATH"'
+  if grep -Eq 'codesign -d --entitlements.*\|\|[[:space:]]*true' "$RELEASE_SCRIPT"; then
+    fail "release.sh does not swallow codesign -d --entitlements errors" "found '|| true' on codesign -d --entitlements"
+  else
+    pass "release.sh does not swallow codesign -d --entitlements errors"
+  fi
+  assert_file_fixed "release.sh parses hdiutil attach -plist" "$RELEASE_SCRIPT" '-plist'
+  assert_file_fixed "release.sh reads MIN_OS from built Info.plist via PlistBuddy" "$RELEASE_SCRIPT" 'Print :LSMinimumSystemVersion'
+  assert_file_fixed "release.sh passes layout icon coordinates to generate-dmg-background.swift" "$RELEASE_SCRIPT" '--left-icon-x "$DMG_LEFT_ICON_X"'
   assert_file_fixed "release.sh verifies codesign -dvv metadata" "$RELEASE_SCRIPT" 'codesign -dvv "$APP_PATH"'
   assert_file_fixed "release.sh asserts Hardened Runtime flag on app" "$RELEASE_SCRIPT" 'flags=.*runtime'
   assert_file_fixed "release.sh asserts secure Timestamp on app" "$RELEASE_SCRIPT" '^Timestamp='
@@ -504,13 +569,24 @@ run_release_guard_tests() {
 
   if [[ -x "$BG_GENERATOR" ]]; then
     pass "generate-dmg-background.swift exists and is executable"
-    local bg_preview="${TMP_DIR}/dmg-bg-preview.png"
-    local bg_tiff="${TMP_DIR}/dmg-bg.tiff"
-    assert_succeeds "generate-dmg-background.swift renders background tiff and preview png" \
-      swift -module-cache-path "${TMP_DIR}/swift-module-cache" "$BG_GENERATOR" \
-        --output "$bg_tiff" --preview-png "$bg_preview"
-    assert_succeeds "DMG background includes menu bar icons and light label pills" \
-      swift -module-cache-path "${TMP_DIR}/swift-module-cache" -e '
+    if grep -Fq "import AppKit" "$BG_GENERATOR"; then
+      fail "generate-dmg-background.swift avoids AppKit for headless safety" "found import AppKit"
+    else
+      pass "generate-dmg-background.swift avoids AppKit for headless safety"
+    fi
+    local bg_bin="${TMP_DIR}/generate-dmg-background"
+    assert_succeeds "generate-dmg-background.swift compiles cleanly with swiftc" \
+      swiftc -module-cache-path "${TMP_DIR}/swift-module-cache" -o "$bg_bin" "$BG_GENERATOR"
+    if [[ -x "$bg_bin" ]]; then
+      assert_succeeds "generate-dmg-background.swift --help exits 0" "$bg_bin" --help
+      assert_fails "generate-dmg-background.swift rejects empty --output" "$bg_bin" --output ""
+      assert_fails "generate-dmg-background.swift rejects unsupported extension .jpg" "$bg_bin" --output "${TMP_DIR}/bad.jpg"
+      local bg_preview="${TMP_DIR}/dmg-bg-preview.png"
+      local bg_tiff="${TMP_DIR}/dmg-bg.tiff"
+      assert_succeeds "generate-dmg-background.swift renders background tiff and preview png" \
+        "$bg_bin" --output "$bg_tiff" --preview-png "$bg_preview" --left-icon-x 165 --right-icon-x 435 --icon-y 228
+      assert_succeeds "DMG background includes menu bar icons and light label pills" \
+        swift -module-cache-path "${TMP_DIR}/swift-module-cache" -e '
 import CoreGraphics
 import Foundation
 import ImageIO
@@ -563,38 +639,85 @@ for centerX in [330, 870] {
     }
 }
 ' "$bg_preview"
+    fi
   else
     fail "generate-dmg-background.swift exists and is executable" "missing or not executable: ${BG_GENERATOR}"
   fi
 
   if [[ -x "$DSSTORE_GENERATOR" ]]; then
     pass "generate-dmg-dsstore.swift exists and is executable"
-    assert_succeeds "generate-dmg-dsstore.swift --help exits 0" \
-      swift -module-cache-path "${TMP_DIR}/swift-module-cache" "$DSSTORE_GENERATOR" --help
-    assert_fails "generate-dmg-dsstore.swift rejects missing required arguments" \
-      swift -module-cache-path "${TMP_DIR}/swift-module-cache" "$DSSTORE_GENERATOR"
-    assert_fails "generate-dmg-dsstore.swift rejects invalid --window-bounds" \
-      swift -module-cache-path "${TMP_DIR}/swift-module-cache" "$DSSTORE_GENERATOR" \
-        --mount-point "$TMP_DIR" --volume-name "Maskerade" --background ".background/bg.tiff" --window-bounds "bad"
-    assert_fails "generate-dmg-dsstore.swift rejects invalid --icon format" \
-      swift -module-cache-path "${TMP_DIR}/swift-module-cache" "$DSSTORE_GENERATOR" \
-        --mount-point "$TMP_DIR" --volume-name "Maskerade" --background ".background/bg.tiff" --icon "missing-coords"
+    local dsstore_bin="${TMP_DIR}/generate-dmg-dsstore"
+    assert_succeeds "generate-dmg-dsstore.swift compiles cleanly with swiftc" \
+      swiftc -module-cache-path "${TMP_DIR}/swift-module-cache" -o "$dsstore_bin" "$DSSTORE_GENERATOR"
 
-    local mock_mount="${TMP_DIR}/mock-dsstore-mount"
-    mkdir -p "${mock_mount}/.background"
-    printf 'fake-tiff' > "${mock_mount}/.background/background.tiff"
-    assert_succeeds "generate-dmg-dsstore.swift writes .DS_Store headlessly" \
-      swift -module-cache-path "${TMP_DIR}/swift-module-cache" "$DSSTORE_GENERATOR" \
-        --mount-point "$mock_mount" \
-        --volume-name "Maskerade" \
-        --background ".background/background.tiff" \
-        --window-bounds "200,300,600,428" \
-        --icon-size 112 \
-        --text-size 13 \
-        --icon "Maskerade.app:165,228" \
+    if [[ -x "$dsstore_bin" ]]; then
+      assert_succeeds "generate-dmg-dsstore.swift --help exits 0" \
+        "$dsstore_bin" --help
+      assert_fails "generate-dmg-dsstore.swift rejects missing required arguments" \
+        "$dsstore_bin"
+      assert_fails "generate-dmg-dsstore.swift rejects invalid --window-bounds" \
+        "$dsstore_bin" \
+          --mount-point "$TMP_DIR" --volume-name "Maskerade" --background ".background/bg.tiff" --window-bounds "bad"
+      assert_fails "generate-dmg-dsstore.swift rejects invalid --icon format" \
+        "$dsstore_bin" \
+          --mount-point "$TMP_DIR" --volume-name "Maskerade" --background ".background/bg.tiff" --icon "missing-coords"
+      assert_fails "generate-dmg-dsstore.swift rejects NaN --icon-size" \
+        "$dsstore_bin" \
+          --mount-point "$TMP_DIR" --volume-name "Maskerade" --background ".background/bg.tiff" --icon-size "nan"
+      assert_fails "generate-dmg-dsstore.swift rejects inf --text-size" \
+        "$dsstore_bin" \
+          --mount-point "$TMP_DIR" --volume-name "Maskerade" --background ".background/bg.tiff" --text-size "inf"
+      assert_fails "generate-dmg-dsstore.swift rejects empty --output" \
+        "$dsstore_bin" \
+          --mount-point "$TMP_DIR" --volume-name "Maskerade" --background ".background/bg.tiff" --output ""
+      assert_fails "generate-dmg-dsstore.swift rejects duplicate --icon names" \
+        "$dsstore_bin" \
+          --mount-point "$TMP_DIR" --volume-name "Maskerade" --background ".background/bg.tiff" \
+          --icon "Maskerade.app:165,228" --icon "maskerade.app:200,228"
+      assert_fails "generate-dmg-dsstore.swift rejects '..' in --background" \
+        "$dsstore_bin" \
+          --mount-point "$TMP_DIR" --volume-name "Maskerade" --background "../escape.tiff"
+      assert_fails "generate-dmg-dsstore.swift rejects '.' segment in --background" \
+        "$dsstore_bin" \
+          --mount-point "$TMP_DIR" --volume-name "Maskerade" --background "./bg.tiff"
+
+      local mock_mount="${TMP_DIR}/mock-dsstore-mount"
+      mkdir -p "${mock_mount}/.background"
+      printf 'fake-tiff' > "${mock_mount}/.background/background.tiff"
+      assert_succeeds "generate-dmg-dsstore.swift writes .DS_Store headlessly" \
+        "$dsstore_bin" \
+          --mount-point "$mock_mount" \
+          --volume-name "Maskerade" \
+          --background ".background/background.tiff" \
+          --window-bounds "200,300,600,428" \
+          --icon-size 112 \
+          --text-size 13 \
+          --icon "Maskerade.app:165,228" \
+          --icon "Applications:435,228"
+      assert_succeeds "generated mock .DS_Store passes binary layout verification" \
+        verify_ds_store_file "${mock_mount}/.DS_Store"
+
+      # Trigger multi-page B-tree splitting and verify non-empty leaves and UTF-16 sort order.
+      local multipage_args=(
+        --mount-point "$mock_mount"
+        --volume-name "Maskerade"
+        --background ".background/background.tiff"
+        --output "${TMP_DIR}/multipage.DS_Store"
+        --window-bounds "200,300,600,428"
+        --icon-size 112
+        --text-size 13
+        --icon "Maskerade.app:165,228"
         --icon "Applications:435,228"
-    assert_succeeds "generated mock .DS_Store passes binary layout verification" \
-      verify_ds_store_file "${mock_mount}/.DS_Store"
+      )
+      local i=0
+      for i in $(seq -w 1 70); do
+        multipage_args+=(--icon "Item_${i}_LongFilenameForBTreeSplitTest.txt:$((10 + 10#$i)),100")
+      done
+      assert_succeeds "generate-dmg-dsstore.swift splits multi-page B-tree cleanly" \
+        "$dsstore_bin" "${multipage_args[@]}"
+      assert_succeeds "multi-page .DS_Store has height >= 1, sorted keys, and no empty leaves" \
+        verify_ds_store_file "${TMP_DIR}/multipage.DS_Store" "" 1
+    fi
   else
     fail "generate-dmg-dsstore.swift exists and is executable" "missing or not executable: ${DSSTORE_GENERATOR}"
   fi
@@ -702,10 +825,10 @@ run_packaging_smoke_test() {
     local env_build=""
     local env_sha=""
     local env_manifest=""
-    env_version="$(bash -c 'set -euo pipefail; source "$1"; printf "%s" "${VERSION:-}"' _ "$release_env" 2>/dev/null || true)"
-    env_build="$(bash -c 'set -euo pipefail; source "$1"; printf "%s" "${BUILD_NUMBER:-}"' _ "$release_env" 2>/dev/null || true)"
-    env_sha="$(bash -c 'set -euo pipefail; source "$1"; printf "%s" "${SHA256:-}"' _ "$release_env" 2>/dev/null || true)"
-    env_manifest="$(bash -c 'set -euo pipefail; source "$1"; printf "%s" "${MANIFEST_PATH:-}"' _ "$release_env" 2>/dev/null || true)"
+    env_version="$(read_env_value "$release_env" "VERSION")"
+    env_build="$(read_env_value "$release_env" "BUILD_NUMBER")"
+    env_sha="$(read_env_value "$release_env" "SHA256")"
+    env_manifest="$(read_env_value "$release_env" "MANIFEST_PATH")"
 
     local canonical_pkg_out=""
     canonical_pkg_out="$(cd "$pkg_out" && pwd)"
@@ -820,7 +943,7 @@ run_packaging_smoke_test() {
       codesign --verify --deep --strict "$mounted_app"
 
     local mounted_entitlements=""
-    mounted_entitlements="$(codesign -d --entitlements - --xml "$mounted_app" 2>/dev/null || true)"
+    mounted_entitlements="$(codesign -d --entitlements - --xml "$mounted_app" 2>/dev/null)"
     if printf '%s' "$mounted_entitlements" | grep -Fq "com.apple.security.get-task-allow"; then
       fail "mounted app omits com.apple.security.get-task-allow entitlement" "found com.apple.security.get-task-allow"
     else
@@ -851,26 +974,51 @@ run_workflow_contract_tests() {
   local ci_yml="${ROOT_DIR}/.github/workflows/ci.yml"
   local release_yml="${ROOT_DIR}/.github/workflows/release.yml"
   local pages_yml="${ROOT_DIR}/.github/workflows/pages.yml"
+  local setup_action="${ROOT_DIR}/.github/actions/setup-macos-env/action.yml"
 
   assert_succeeds "ci.yml is valid YAML" ruby -ryaml -e 'YAML.load_file(ARGV[0])' "$ci_yml"
   assert_succeeds "release.yml is valid YAML" ruby -ryaml -e 'YAML.load_file(ARGV[0])' "$release_yml"
   assert_succeeds "pages.yml is valid YAML" ruby -ryaml -e 'YAML.load_file(ARGV[0])' "$pages_yml"
+  assert_succeeds "setup-macos-env/action.yml is valid YAML" ruby -ryaml -e 'YAML.load_file(ARGV[0])' "$setup_action"
+
+  assert_file_fixed "setup-macos-env prioritizes /opt/homebrew/bin before /usr/local/bin" \
+    "$setup_action" 'for dir in /opt/homebrew/bin /usr/local/bin; do'
 
   local wf=""
   for wf in "$ci_yml" "$release_yml" "$pages_yml"; do
     local wf_name
     wf_name="$(basename "$wf")"
-    assert_succeeds "${wf_name} pins every uses: to a 40-char commit SHA" ruby -ryaml -e '
+    assert_succeeds "${wf_name} pins every remote uses: (step and job) to a 40-char commit SHA" ruby -ryaml -e '
       doc = YAML.load_file(ARGV[0])
       uses = []
       (doc["jobs"] || {}).each_value do |job|
+        next unless job.is_a?(Hash)
+        uses << job["uses"] if job["uses"]
         (job["steps"] || []).each do |step|
           uses << step["uses"] if step.is_a?(Hash) && step["uses"]
         end
       end
       abort "no uses: entries found" if uses.empty?
-      bad = uses.reject { |u| u =~ /\A[^@]+@[0-9a-f]{40}\z/ }
+      remote = uses.reject { |u| u.start_with?("./") }
+      bad = remote.reject { |u| u =~ /\A[^@]+@[0-9a-f]{40}\z/ }
       abort "unpinned actions: #{bad.join(", ")}" unless bad.empty?
+    ' "$wf"
+
+    assert_succeeds "${wf_name} sets persist-credentials: false on every actions/checkout" ruby -ryaml -e '
+      doc = YAML.load_file(ARGV[0])
+      checkouts = 0
+      (doc["jobs"] || {}).each do |jname, job|
+        next unless job.is_a?(Hash)
+        (job["steps"] || []).each do |step|
+          next unless step.is_a?(Hash) && step["uses"].to_s.start_with?("actions/checkout@")
+          checkouts += 1
+          with_cfg = step["with"]
+          unless with_cfg.is_a?(Hash) && with_cfg["persist-credentials"] == false
+            abort "job #{jname} checkout missing persist-credentials: false"
+          end
+        end
+      end
+      abort "expected at least one actions/checkout" if checkouts == 0
     ' "$wf"
 
     assert_succeeds "${wf_name} defines timeout-minutes on every job" ruby -ryaml -e '
@@ -895,11 +1043,15 @@ run_workflow_contract_tests() {
   assert_file_fixed "release.yml restricts non-dry-run dispatch to refs/heads/main" "$release_yml" 'refs/heads/main'
   assert_file_fixed "release.yml requires explicit version for non-dry-run workflow_dispatch" "$release_yml" 'Non-dry-run workflow_dispatch releases require an explicit version input'
   assert_file_fixed "release.yml refuses to publish placeholder version 0.0.0" "$release_yml" 'Refusing to publish placeholder version'
+  assert_file_fixed "release.yml checks remote tag existence before workflow_dispatch publish" "$release_yml" 'git ls-remote --exit-code --tags origin "refs/tags/${TAG}"'
   if grep -Fq -- "--verify-project-version" "$release_yml"; then
     fail "release.yml does not require project.yml version sync" "found --verify-project-version in release.yml"
   else
     pass "release.yml does not require project.yml version sync"
   fi
+  assert_file_fixed "release.yml sets umask 077 before handling signing material" "$release_yml" 'umask 077'
+  assert_file_fixed "release.yml uses unique per-run keychain filename" "$release_yml" 'build-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.keychain-db'
+  assert_file_fixed "release.yml falls back to login.keychain-db when saved keychains file is empty" "$release_yml" 'login.keychain-db'
   assert_file_fixed "release.yml passes --keychain to release.sh" "$release_yml" '--keychain "$KEYCHAIN_PATH"'
   assert_file_fixed "release.yml isolates user keychain search list to temp keychain" "$release_yml" 'security list-keychains -d user -s "$KEYCHAIN_PATH"'
   assert_file_fixed "release.yml restores saved user keychain list on cleanup" "$release_yml" 'security list-keychains -d user -s "${RESTORE_KEYCHAINS[@]}"'
@@ -916,11 +1068,29 @@ run_workflow_contract_tests() {
   else
     pass "release.yml refuses to clobber existing GitHub Releases"
   fi
+  if grep -Fq "Maskerade-*.dmg" "$release_yml"; then
+    fail "release.yml uses exact artifact paths instead of DMG globs" "found Maskerade-*.dmg glob in release.yml"
+  else
+    pass "release.yml uses exact artifact paths instead of DMG globs"
+  fi
+  assert_succeeds "release.yml separates build (contents: read), publish (contents: write), and bump-homebrew-cask (permissions: {})" ruby -ryaml -e '
+    doc = YAML.load_file(ARGV[0])
+    jobs = doc["jobs"] || {}
+    rel = jobs["release"] or abort "missing release job"
+    pub = jobs["publish"] or abort "missing publish job"
+    bump = jobs["bump-homebrew-cask"] or abort "missing bump-homebrew-cask job"
+    abort "release job should only have contents: read" unless rel["permissions"] == { "contents" => "read" }
+    abort "publish job must have contents: write" unless pub["permissions"] == { "contents" => "write" }
+    abort "bump-homebrew-cask must have empty permissions {}" unless bump["permissions"] == {}
+    abort "publish job must depend on release" unless pub["needs"] == "release" || pub["needs"] == ["release"]
+  ' "$release_yml"
+  assert_file_fixed "release.yml publish job verifies artifact checksum with shasum -a 256 -c" "$release_yml" 'shasum -a 256 -c "Maskerade-${VERSION}.dmg.sha256"'
   assert_file_fixed "release.yml uploads update.json artifact" "$release_yml" 'build/release/update.json'
   assert_file_fixed "release.yml attaches update.json to GitHub Release" "$release_yml" 'gh release create "$TAG" "$DMG" "$SHA" "$MANIFEST"'
   assert_file_fixed "release.yml titles GitHub Releases with the tag" "$release_yml" '--title "$TAG"'
   assert_file_fixed "release.yml unsets HOMEBREW_NO_AUTO_UPDATE before cask bump" "$release_yml" "unset HOMEBREW_NO_AUTO_UPDATE"
-  assert_file_fixed "release.yml retries checking release URL reachability" "$release_yml" 'curl --fail --silent --show-error --location --head "$RELEASE_URL"'
+  assert_file_fixed "release.yml prioritizes /opt/homebrew/bin before /usr/local/bin in cask bump" "$release_yml" 'for dir in /opt/homebrew/bin /usr/local/bin; do'
+  assert_file_fixed "release.yml retries checking release URL reachability with curl timeouts" "$release_yml" 'curl --fail --silent --show-error --location --head --connect-timeout 10 --max-time 30 "$RELEASE_URL"'
   assert_file_fixed "release.yml passes HOMEBREW_GIT_NAME for cask bump" "$release_yml" "HOMEBREW_GIT_NAME:"
   if grep -Fq "git config --global" "$release_yml"; then
     fail "release.yml does not mutate global git config" "found 'git config --global' in release.yml"
@@ -938,6 +1108,13 @@ run_update_manifest_tests() {
   fi
   pass "generate-update-manifest.sh exists and is executable"
 
+  if grep -Fq '.tmp.$$' "$MANIFEST_GENERATOR"; then
+    fail "generate-update-manifest.sh uses mktemp instead of predictable .tmp.\$\$" "found .tmp.\$\$"
+  else
+    pass "generate-update-manifest.sh uses mktemp instead of predictable .tmp.\$\$"
+  fi
+  assert_file_fixed "generate-update-manifest.sh creates temp file with mktemp" "$MANIFEST_GENERATOR" 'mktemp'
+
   local valid_sha="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
   local out_json="${TMP_DIR}/update-manifest.json"
 
@@ -947,6 +1124,11 @@ run_update_manifest_tests() {
   assert_fails "manifest rejects invalid sha256" "$MANIFEST_GENERATOR" --version "1.0.0" --build-number 1 --sha256 "not-hex"
   assert_fails "manifest rejects invalid min-os" "$MANIFEST_GENERATOR" --version "1.0.0" --build-number 1 --sha256 "$valid_sha" --min-os "26"
   assert_fails "manifest rejects invalid published-at" "$MANIFEST_GENERATOR" --version "1.0.0" --build-number 1 --sha256 "$valid_sha" --published-at "2026-12-23"
+  assert_fails "manifest rejects impossible calendar date 2026-02-30T12:00:00Z" "$MANIFEST_GENERATOR" --version "1.0.0" --build-number 1 --sha256 "$valid_sha" --published-at "2026-02-30T12:00:00Z"
+  assert_fails "manifest rejects non-leap day 2026-02-29T12:00:00Z" "$MANIFEST_GENERATOR" --version "1.0.0" --build-number 1 --sha256 "$valid_sha" --published-at "2026-02-29T12:00:00Z"
+  assert_fails "manifest rejects invalid hour 2026-12-23T25:00:00Z" "$MANIFEST_GENERATOR" --version "1.0.0" --build-number 1 --sha256 "$valid_sha" --published-at "2026-12-23T25:00:00Z"
+  assert_succeeds "manifest accepts valid leap day 2024-02-29T23:59:59Z" \
+    "$MANIFEST_GENERATOR" --version "1.0.0" --build-number 1 --sha256 "$valid_sha" --published-at "2024-02-29T23:59:59Z"
 
   assert_succeeds "manifest generates valid update.json" \
     "$MANIFEST_GENERATOR" \
