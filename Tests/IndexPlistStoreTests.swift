@@ -510,6 +510,51 @@ final class IndexPlistStoreTests: XCTestCase {
         )
     }
 
+    func testApplyThrowsAndLeavesPlistUntouchedWhenBackupWriteFails() throws {
+        let originalURL = URL(fileURLWithPath: "/System/Library/Original.heic")
+        try writeFixturePlist(
+            systemDefaultURL: originalURL,
+            displayUUIDs: ["UUID-A"],
+            spaces: ["SPACE-1": ["UUID-A"]]
+        )
+        let originalData = try Data(contentsOf: plistURL)
+        let targetURL = URL(fileURLWithPath: "/tmp/masked.png")
+
+        // Case 1: Backup parent path is a regular file so directory creation fails.
+        let blockingFile = tempDir.appendingPathComponent("not-a-directory", isDirectory: false)
+        try Data("blocker".utf8).write(to: blockingFile)
+        let unreachableBackupURL = blockingFile.appendingPathComponent("Index.plist.bak", isDirectory: false)
+        let blockedParentStore = IndexPlistStore(plistURL: plistURL, backupURL: unreachableBackupURL)
+
+        XCTAssertFalse(blockedParentStore.hasBackup)
+        XCTAssertThrowsError(try blockedParentStore.apply(assignments: ["UUID-A": targetURL], force: false)) { error in
+            guard case let .backupFailed(url, detail) = error as? IndexPlistStoreError else {
+                XCTFail("Expected backupFailed error, got \(error)")
+                return
+            }
+            XCTAssertEqual(url, unreachableBackupURL)
+            XCTAssertFalse(detail.isEmpty)
+        }
+        XCTAssertFalse(blockedParentStore.hasBackup)
+        XCTAssertEqual(try Data(contentsOf: plistURL), originalData)
+
+        // Case 2: Backup path itself is a directory so hasBackup is false and atomic write fails.
+        let directoryAtBackupPath = tempDir.appendingPathComponent("BackupDirCollision", isDirectory: true)
+        try FileManager.default.createDirectory(at: directoryAtBackupPath, withIntermediateDirectories: true)
+        let collidingStore = IndexPlistStore(plistURL: plistURL, backupURL: directoryAtBackupPath)
+
+        XCTAssertFalse(collidingStore.hasBackup)
+        XCTAssertThrowsError(try collidingStore.apply(assignments: ["UUID-A": targetURL], force: false)) { error in
+            guard case let .backupFailed(url, _) = error as? IndexPlistStoreError else {
+                XCTFail("Expected backupFailed error, got \(error)")
+                return
+            }
+            XCTAssertEqual(url, directoryAtBackupPath)
+        }
+        XCTAssertFalse(collidingStore.hasBackup)
+        XCTAssertEqual(try Data(contentsOf: plistURL), originalData)
+    }
+
     func testSymlinkedURLComparisonAndMissingSpaceDisplaysDictCreation() throws {
         let realImageURL = tempDir.appendingPathComponent("real_wallpaper.png")
         try Data("img".utf8).write(to: realImageURL)

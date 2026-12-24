@@ -10,6 +10,7 @@ enum IndexPlistStoreError: LocalizedError, Equatable, Sendable {
     case unreadablePlist(URL)
     case invalidSchema(String)
     case serializationFailed
+    case backupFailed(URL, String)
     case backupNotFound
 
     var errorDescription: String? {
@@ -22,6 +23,8 @@ enum IndexPlistStoreError: LocalizedError, Equatable, Sendable {
             return "Unexpected wallpaper store schema: \(detail)."
         case .serializationFailed:
             return "Failed to serialize updated wallpaper store."
+        case let .backupFailed(url, detail):
+            return "Failed to create wallpaper store backup at \(url.path): \(detail)"
         case .backupNotFound:
             return "No wallpaper store backup was found to restore."
         }
@@ -42,7 +45,8 @@ struct IndexPlistStore: Sendable {
 
     var hasBackup: Bool {
         let fm = FileManager.default
-        return fm.fileExists(atPath: backupURL.path) || fm.fileExists(atPath: legacyBackupURL.path)
+        return Self.regularFileExists(at: backupURL, fileManager: fm)
+            || Self.regularFileExists(at: legacyBackupURL, fileManager: fm)
     }
 
     init(plistURL: URL? = nil, backupURL: URL? = nil) {
@@ -106,7 +110,7 @@ struct IndexPlistStore: Sendable {
             throw IndexPlistStoreError.invalidSchema("Missing SystemDefault, Displays, or Spaces")
         }
 
-        createOneTimeBackupIfNeeded(rawData: rawData)
+        try createOneTimeBackupIfNeeded(rawData: rawData)
 
         let now = Date()
         for (uuid, assignment) in normalized {
@@ -157,9 +161,9 @@ struct IndexPlistStore: Sendable {
     func restoreBackup() throws {
         let fm = FileManager.default
         let sourceBackupURL: URL
-        if fm.fileExists(atPath: backupURL.path) {
+        if Self.regularFileExists(at: backupURL, fileManager: fm) {
             sourceBackupURL = backupURL
-        } else if fm.fileExists(atPath: legacyBackupURL.path) {
+        } else if Self.regularFileExists(at: legacyBackupURL, fileManager: fm) {
             sourceBackupURL = legacyBackupURL
         } else {
             throw IndexPlistStoreError.backupNotFound
@@ -285,14 +289,23 @@ struct IndexPlistStore: Sendable {
         return (root, data)
     }
 
-    private func createOneTimeBackupIfNeeded(rawData: Data) {
+    private func createOneTimeBackupIfNeeded(rawData: Data) throws {
         guard !hasBackup else { return }
         let fm = FileManager.default
-        try? fm.createDirectory(
-            at: backupURL.deletingLastPathComponent(),
-            withIntermediateDirectories: true
-        )
-        try? rawData.write(to: backupURL, options: .atomic)
+        do {
+            try fm.createDirectory(
+                at: backupURL.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try rawData.write(to: backupURL, options: .atomic)
+        } catch {
+            throw IndexPlistStoreError.backupFailed(backupURL, error.localizedDescription)
+        }
+    }
+
+    private static func regularFileExists(at url: URL, fileManager: FileManager) -> Bool {
+        var isDirectory: ObjCBool = false
+        return fileManager.fileExists(atPath: url.path, isDirectory: &isDirectory) && !isDirectory.boolValue
     }
 
     private static func setDesktop(

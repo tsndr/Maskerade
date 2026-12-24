@@ -865,6 +865,30 @@ final class WallpaperCoordinatorTests: XCTestCase {
     }
 
     @MainActor
+    func testReconcileApplyFailureMarksAllDisplaysFailedAndDoesNotEnterFallbackMode() async throws {
+        let primary = makeDisplay(id: 1, uuid: "DISP-A", width: 3456, height: 2234, scale: 2.0, menuBarHeightPx: 74)
+        let secondary = makeDisplay(id: 2, uuid: "DISP-B", width: 5120, height: 2880, scale: 2.0, menuBarHeightPx: 50)
+
+        let harness = try makeHarness(displays: [primary, secondary])
+        defer { harness.cleanup() }
+
+        let reason = "Failed to create wallpaper store backup at /tmp/Index.plist.bak: Permission denied"
+        harness.applier.configure(
+            hasBackup: false,
+            nextApplyMode: .failed(reason: reason)
+        )
+        _ = try await seedStoredSource(in: harness)
+
+        await harness.coordinator.reconcile(force: false)
+
+        XCTAssertFalse(harness.coordinator.isFallbackMode)
+        XCTAssertFalse(harness.coordinator.hasBackup)
+        XCTAssertEqual(harness.coordinator.displayStates[primary.uuid], .failed(reason))
+        XCTAssertEqual(harness.coordinator.displayStates[secondary.uuid], .failed(reason))
+        XCTAssertEqual(harness.coordinator.statusMessage, reason)
+    }
+
+    @MainActor
     func testFullScreenZeroMenuBarProtectionPreservesCachedHeightAndHonorsAutoHide() async throws {
         let desktopDisplay = makeDisplay(
             id: 1,

@@ -6,6 +6,7 @@ enum WallpaperApplyMode: Equatable, Sendable {
     case indexPlistUpdated
     case alreadyInSync
     case workspaceFallback(reason: String, failedDisplayUUIDs: Set<String>)
+    case failed(reason: String)
 }
 
 protocol WallpaperApplying: Sendable {
@@ -142,6 +143,11 @@ struct WallpaperApplier: WallpaperApplying, Sendable {
             _ = await catchUpActiveSpace(assignments: assignments, force: force)
             return .alreadyInSync
         case let .failure(error):
+            // Never fall back to NSWorkspace if creating the one-time backup failed,
+            // since setDesktopImageURL still mutates the active Space in Index.plist.
+            if case .backupFailed = error as? IndexPlistStoreError {
+                return .failed(reason: error.localizedDescription)
+            }
             let primaryURLs = assignments.compactMapValues(\.primaryURL)
             let failedDisplayUUIDs = await applyActiveSpace(assignments: primaryURLs, force: force)
             return .workspaceFallback(

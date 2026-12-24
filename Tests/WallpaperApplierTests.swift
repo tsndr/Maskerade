@@ -180,6 +180,53 @@ final class WallpaperApplierTests: XCTestCase {
         XCTAssertEqual(restartCount.withLock { $0 }, 0)
     }
 
+    @MainActor
+    func testApplyAllSpacesAbortsWithoutWorkspaceFallbackWhenBackupFails() async throws {
+        let originalURL = URL(fileURLWithPath: "/System/Library/Original.heic")
+        try writeFixturePlist(initialURL: originalURL, displayUUIDs: ["UUID-A"])
+        let originalData = try Data(contentsOf: plistURL)
+
+        let blockingFile = tempDir.appendingPathComponent("backup-blocker", isDirectory: false)
+        try Data("blocker".utf8).write(to: blockingFile)
+        let unreachableBackupURL = blockingFile.appendingPathComponent("Index.plist.bak", isDirectory: false)
+
+        let clearedCount = OSAllocatedUnfairLock(initialState: 0)
+        let restartCount = OSAllocatedUnfairLock(initialState: 0)
+        let recorder = DesktopApplyRecorder()
+        let screensByUUID: [String: NSScreen] = NSScreen.screens.first.map { ["UUID-A": $0] } ?? [:]
+        let inspector = MockDisplayInspector(screensByUUID: screensByUUID)
+
+        let applier = WallpaperApplier(
+            indexPlistStore: IndexPlistStore(plistURL: plistURL, backupURL: unreachableBackupURL),
+            wallpaperCacheDirectory: cacheDir,
+            displayInspector: inspector,
+            desktopImageURLForScreen: { _ in originalURL },
+            setDesktopImage: { url, _, _ in
+                recorder.appliedURLs.append(url)
+            },
+            restartAgent: {
+                restartCount.withLock { $0 += 1 }
+            },
+            clearCache: { _ in
+                clearedCount.withLock { $0 += 1 }
+            }
+        )
+
+        let targetURL = tempDir.appendingPathComponent("masked.png")
+        let mode = await applier.applyAllSpaces(assignments: ["UUID-A": targetURL], force: false)
+
+        guard case let .failed(reason) = mode else {
+            XCTFail("Expected failed apply mode, got \(mode)")
+            return
+        }
+        XCTAssertTrue(reason.contains(unreachableBackupURL.path))
+        XCTAssertFalse(applier.hasBackup)
+        XCTAssertEqual(try Data(contentsOf: plistURL), originalData)
+        XCTAssertTrue(recorder.appliedURLs.isEmpty)
+        XCTAssertEqual(clearedCount.withLock { $0 }, 0)
+        XCTAssertEqual(restartCount.withLock { $0 }, 0)
+    }
+
     func testRestoreBackupRestoresPlistClearsCacheAndRestartsAgent() async throws {
         let originalURL = URL(fileURLWithPath: "/System/Library/Original.heic")
         try writeFixturePlist(initialURL: originalURL, displayUUIDs: ["UUID-A"])

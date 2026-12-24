@@ -120,6 +120,7 @@ final class WallpaperCoordinator {
     private var activeOpenPanel: NSOpenPanel?
     private var hasStarted: Bool = false
     private var didRunFallbackLoginTrigger: Bool = false
+    private var isApplyBlocked: Bool = false
     private var cachedMenuBarHeights: [DisplayGeometryKey: Int] = [:]
 
     init(
@@ -387,6 +388,7 @@ final class WallpaperCoordinator {
         fallbackScheduler?.stop()
 
         isSyncing = true
+        isApplyBlocked = false
         statusMessage = nil
         // Clear selection before awaiting restore so concurrent display events cannot re-apply it.
         library = .empty
@@ -444,6 +446,7 @@ final class WallpaperCoordinator {
         pruneTask = nil
         fallbackScheduler?.stop()
         isSyncing = false
+        isApplyBlocked = false
 
         do {
             try sourceStore.clearSource()
@@ -972,12 +975,15 @@ final class WallpaperCoordinator {
 
             updateHasBackup(applier.hasBackup)
 
+            var shouldPruneCache = didRenderAny || applyMode != .alreadyInSync
             switch applyMode {
             case .indexPlistUpdated, .alreadyInSync:
+                isApplyBlocked = false
                 updateIsFallbackMode(false)
                 fallbackScheduler?.configure(assignments: assignments, active: false)
                 statusMessage = firstError
             case let .workspaceFallback(reason, failedDisplayUUIDs):
+                isApplyBlocked = false
                 updateIsFallbackMode(true)
                 fallbackScheduler?.configure(assignments: assignments, active: true)
                 if !didRunFallbackLoginTrigger {
@@ -996,12 +1002,25 @@ final class WallpaperCoordinator {
                 } else {
                     statusMessage = fallbackMessage
                 }
+            case let .failed(reason):
+                isApplyBlocked = true
+                shouldPruneCache = false
+                updateIsFallbackMode(false)
+                fallbackScheduler?.configure(assignments: [:], active: false)
+                for uuid in assignments.keys {
+                    updatedStates[uuid] = .failed(reason)
+                }
+                if let firstError {
+                    statusMessage = "\(firstError) (\(reason))"
+                } else {
+                    statusMessage = reason
+                }
             }
 
             updateDisplayStates(updatedStates)
             didCommitFinalStates = true
 
-            if (didRenderAny || applyMode != .alreadyInSync), normalized.skippedCount == 0 {
+            if shouldPruneCache, normalized.skippedCount == 0 {
                 let activeHashes = currentLibrary.allReferencedAssetIDs
                 let activePrefixes = activeHashes.map { "\($0)_" }
                 let prunedFlags = upscaledFlags.filter { entry in
@@ -1036,7 +1055,7 @@ final class WallpaperCoordinator {
     }
 
     private func catchUpActiveSpace() {
-        guard !isSyncing, !library.isEmpty else { return }
+        guard !isSyncing, !library.isEmpty, !isApplyBlocked else { return }
         let normalized = normalizeDisplays(displayInspector.connectedDisplays())
         updateDisplays(normalized.uiDisplays)
 
