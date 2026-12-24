@@ -16,8 +16,6 @@
   <a href="https://tsndr.github.io/Maskerade/">Website</a>
   ·
   <a href="https://github.com/tsndr/Maskerade/releases">Releases</a>
-  ·
-  <a href="CHANGELOG.md">Changelog</a>
 </p>
 
 <p align="center">
