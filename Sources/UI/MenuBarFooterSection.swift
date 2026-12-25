@@ -22,14 +22,29 @@ struct MenuBarFooterSection: View {
             )
 
             HStack {
-                Button {
-                    coordinator.refreshNow()
-                } label: {
-                    Label("Refresh", systemImage: "arrow.clockwise")
+                HStack(spacing: 6) {
+                    Button {
+                        coordinator.refreshNow()
+                    } label: {
+                        Label("Refresh", systemImage: "arrow.clockwise")
+                    }
+                    .controlSize(.small)
+                    .keyboardShortcut("r", modifiers: .command)
+                    .disabled(!coordinator.hasAnyWallpaper || coordinator.isSyncing)
+
+                    if coordinator.canReset {
+                        Button("Reset") {
+                            coordinator.resetWallpapers()
+                        }
+                        .controlSize(.small)
+                        .disabled(coordinator.isSyncing)
+                        .help(
+                            coordinator.hasBackup
+                                ? "Restore original wallpapers and clear all selected images."
+                                : "Clear all selected wallpapers."
+                        )
+                    }
                 }
-                .controlSize(.small)
-                .keyboardShortcut("r", modifiers: .command)
-                .disabled(!coordinator.hasAnyWallpaper || coordinator.isSyncing)
 
                 Spacer()
 

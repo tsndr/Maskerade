@@ -46,6 +46,5 @@ struct ShuffleControlsView: View {
             .disabled(coordinator.isSyncing)
             .accessibilityLabel("Shuffle order")
         }
-        .padding(.top, 2)
     }
 }

@@ -65,22 +65,24 @@ struct PlaylistPreviewView: View {
     }
 
     private var multiImageStrip: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            LazyHStack(spacing: 6) {
-                ForEach(assets, id: \.sha256Prefix) { asset in
-                    PlaylistThumbnailTile(
-                        coordinator: coordinator,
-                        asset: asset
-                    )
+        ZStack {
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 6) {
+                    ForEach(assets, id: \.sha256Prefix) { asset in
+                        PlaylistThumbnailTile(
+                            coordinator: coordinator,
+                            asset: asset
+                        )
+                    }
+                    AddWallpaperTileButton(isDisabled: coordinator.isSyncing) {
+                        onChooseWallpapers(true)
+                    }
                 }
-                AddWallpaperTileButton(isDisabled: coordinator.isSyncing) {
-                    onChooseWallpapers(true)
-                }
+                .padding(.horizontal, 6)
             }
-            .padding(6)
+            .fixedSize(horizontal: false, vertical: true)
         }
-        .frame(maxWidth: .infinity, minHeight: 76)
-        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(.quaternary.opacity(0.35))
         .dropTargetCard { items in
             WallpaperDropHandler.handleDrop(
@@ -99,13 +101,25 @@ struct PlaylistPreviewView: View {
             onChooseWallpapers(false)
         } label: {
             ZStack {
-                if let singleAsset, let previewImage = coordinator.thumbnail(for: singleAsset) {
-                    Image(nsImage: previewImage)
-                        .resizable()
-                        .aspectRatio(contentMode: .fill)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 120)
-                        .clipped()
+                if let singleAsset {
+                    if let previewImage = coordinator.thumbnail(for: singleAsset) {
+                        Color.clear
+                            .overlay {
+                                Image(nsImage: previewImage)
+                                    .resizable()
+                                    .aspectRatio(contentMode: .fill)
+                            }
+                            .clipped()
+                    } else {
+                        Rectangle()
+                            .fill(.quaternary.opacity(0.4))
+                            .overlay {
+                                Image(systemName: "photo")
+                                    .font(.title2)
+                                    .foregroundStyle(.secondary)
+                                    .accessibilityHidden(true)
+                            }
+                    }
                 } else {
                     VStack(spacing: 6) {
                         Image(systemName: "photo.badge.plus")
@@ -118,10 +132,11 @@ struct PlaylistPreviewView: View {
                             .multilineTextAlignment(.center)
                             .padding(.horizontal, 8)
                     }
-                    .frame(maxWidth: .infinity, minHeight: 120)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(.quaternary.opacity(0.4))
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
