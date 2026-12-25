@@ -2,7 +2,7 @@ import SwiftUI
 
 struct SourceWallpaperSection: View {
     var coordinator: WallpaperCoordinator
-    @Environment(\.dismiss) private var dismiss
+    var dismissAction: @MainActor () -> Void = {}
 
     var body: some View {
         let playlist = coordinator.activePlaylist
@@ -116,7 +116,7 @@ struct SourceWallpaperSection: View {
 
     private func openWallpaperPicker(append: Bool) {
         coordinator.chooseWallpapers(append: append, for: coordinator.selectedScope) {
-            dismiss()
+            dismissAction()
         }
     }
 }

@@ -89,72 +89,6 @@ final class MenuBarWindowPositionerTests: XCTestCase {
         )
     }
 
-    func testMatchingStatusItemFrameSelectsActiveDisplayAndIgnoresNonMenuBarFrames() {
-        let primaryScreen = CGRect(x: 0, y: 0, width: 1728, height: 1117)
-        let secondaryScreen = CGRect(x: 1728, y: 0, width: 2560, height: 1440)
-
-        let primaryIcon = CGRect(x: 1300, y: 1080, width: 28, height: 37)
-        let secondaryIcon = CGRect(x: 3800, y: 1415, width: 28, height: 25)
-        let nonMenuBarFrame = CGRect(x: 3790, y: 900, width: 28, height: 25)
-        let zeroSizeFrame = CGRect(x: 3810, y: 1415, width: 0, height: 25)
-
-        let matchedOnSecondary = MenuBarWindowPositioner.matchingStatusItemFrame(
-            from: [primaryIcon, nonMenuBarFrame, zeroSizeFrame, secondaryIcon],
-            on: secondaryScreen,
-            mouseLocation: CGPoint(x: 3805, y: 1425)
-        )
-        XCTAssertEqual(matchedOnSecondary, secondaryIcon)
-
-        let matchedOnPrimary = MenuBarWindowPositioner.matchingStatusItemFrame(
-            from: [primaryIcon, secondaryIcon],
-            on: primaryScreen,
-            mouseLocation: CGPoint(x: 1310, y: 1100)
-        )
-        XCTAssertEqual(matchedOnPrimary, primaryIcon)
-    }
-
-    func testMatchingStatusItemFramePicksClosestToMouseLocationX() {
-        let screen = CGRect(x: 0, y: 0, width: 1728, height: 1117)
-        let leftIcon = CGRect(x: 1200, y: 1080, width: 28, height: 37)
-        let rightIcon = CGRect(x: 1420, y: 1080, width: 28, height: 37)
-
-        let matched = MenuBarWindowPositioner.matchingStatusItemFrame(
-            from: [leftIcon, rightIcon],
-            on: screen,
-            mouseLocation: CGPoint(x: 1430, y: 1095)
-        )
-
-        XCTAssertEqual(matched, rightIcon)
-    }
-
-    func testMatchingStatusItemFrameReturnsNilWhenNoValidCandidatesExist() {
-        let screen = CGRect(x: 0, y: 0, width: 1728, height: 1117)
-        let tooLow = CGRect(x: 1200, y: 900, width: 28, height: 37)
-        let tooHigh = CGRect(x: 1200, y: 1130, width: 28, height: 37)
-        let offScreen = CGRect(x: 2000, y: 1080, width: 28, height: 37)
-
-        let matched = MenuBarWindowPositioner.matchingStatusItemFrame(
-            from: [tooLow, tooHigh, offScreen],
-            on: screen,
-            mouseLocation: CGPoint(x: 1214, y: 1095)
-        )
-
-        XCTAssertNil(matched)
-    }
-
-    func testMatchingStatusItemFrameAllowsAutoHiddenSlidingMenuBarAboveScreenTop() {
-        let screen = CGRect(x: 0, y: 0, width: 1728, height: 1117)
-        let slidingIcon = CGRect(x: 1300, y: 1105, width: 28, height: 37)
-
-        let matched = MenuBarWindowPositioner.matchingStatusItemFrame(
-            from: [slidingIcon],
-            on: screen,
-            mouseLocation: CGPoint(x: 1314, y: 1115)
-        )
-
-        XCTAssertEqual(matched, slidingIcon)
-    }
-
     func testCenteredOriginXClampsAgainstVisibleFrameForSideDock() {
         let leftDockVisibleFrame = CGRect(x: 72, y: 0, width: 1656, height: 1080)
         let leftEdgeIcon = CGRect(x: 80, y: 1080, width: 28, height: 37)
@@ -179,36 +113,6 @@ final class MenuBarWindowPositionerTests: XCTestCase {
         )
     }
 
-    func testMatchingAndClampingOnNegativeSecondaryDisplayWithSideDock() {
-        let screenFrame = CGRect(x: -2560, y: -300, width: 2560, height: 1440)
-        let visibleFrame = CGRect(x: -2488, y: -300, width: 2488, height: 1415)
-        let normalIcon = CGRect(x: -2500, y: 1115, width: 28, height: 25)
-        let slidingIcon = CGRect(x: -400, y: 1132, width: 28, height: 25)
-
-        let matchedSliding = MenuBarWindowPositioner.matchingStatusItemFrame(
-            from: [normalIcon, slidingIcon],
-            on: screenFrame,
-            mouseLocation: CGPoint(x: -386, y: 1138)
-        )
-        XCTAssertEqual(matchedSliding, slidingIcon)
-
-        let matchedNormal = MenuBarWindowPositioner.matchingStatusItemFrame(
-            from: [normalIcon, slidingIcon],
-            on: screenFrame,
-            mouseLocation: CGPoint(x: -2486, y: 1125)
-        )
-        XCTAssertEqual(matchedNormal, normalIcon)
-
-        XCTAssertEqual(
-            MenuBarWindowPositioner.centeredOriginX(
-                iconFrame: normalIcon,
-                windowWidth: 288,
-                screenFrame: visibleFrame
-            ),
-            -2480
-        )
-    }
-
     func testClampedOriginYPreventsClippingBelowVisibleFrame() {
         let visibleFrame = CGRect(x: 0, y: 70, width: 1728, height: 1010)
 
@@ -220,5 +124,55 @@ final class MenuBarWindowPositionerTests: XCTestCase {
             MenuBarWindowPositioner.clampedOriginY(currentY: 400, visibleFrame: visibleFrame),
             400
         )
+    }
+
+    func testAnchoredFrameCentersBelowStatusItemAndKeepsTopEdgeAnchoredOnResize() {
+        let visibleFrame = CGRect(x: 0, y: 70, width: 1728, height: 1010)
+        let iconFrame = CGRect(x: 1180, y: 1080, width: 28, height: 37)
+
+        let compact = MenuBarWindowPositioner.anchoredFrame(
+            iconFrame: iconFrame,
+            windowSize: CGSize(width: 304, height: 340),
+            visibleFrame: visibleFrame
+        )
+        let expanded = MenuBarWindowPositioner.anchoredFrame(
+            iconFrame: iconFrame,
+            windowSize: CGSize(width: 304, height: 460),
+            visibleFrame: visibleFrame
+        )
+
+        XCTAssertEqual(compact, CGRect(x: 1042, y: 734, width: 304, height: 340))
+        XCTAssertEqual(expanded, CGRect(x: 1042, y: 614, width: 304, height: 460))
+        XCTAssertEqual(compact.maxY, expanded.maxY)
+    }
+
+    func testAnchoredFrameRespectsAutoHiddenSlidDownMenuBarAndClampsTallPanel() {
+        let autoHiddenVisibleFrame = CGRect(x: 0, y: 0, width: 1728, height: 1117)
+        let slidDownIcon = CGRect(x: 1300, y: 1080, width: 28, height: 37)
+
+        let frame = MenuBarWindowPositioner.anchoredFrame(
+            iconFrame: slidDownIcon,
+            windowSize: CGSize(width: 304, height: 400),
+            visibleFrame: autoHiddenVisibleFrame
+        )
+        XCTAssertEqual(frame.maxY, 1074)
+
+        let shortVisibleFrame = CGRect(x: 0, y: 70, width: 1728, height: 400)
+        let clamped = MenuBarWindowPositioner.anchoredFrame(
+            iconFrame: CGRect(x: 1300, y: 470, width: 28, height: 30),
+            windowSize: CGSize(width: 304, height: 420),
+            visibleFrame: shortVisibleFrame
+        )
+        XCTAssertEqual(clamped.origin.y, 78)
+    }
+
+    func testFallbackFrameAnchorsToTopRightOfVisibleFrame() {
+        let visibleFrame = CGRect(x: 0, y: 70, width: 1728, height: 1010)
+        let frame = MenuBarWindowPositioner.fallbackFrame(
+            windowSize: CGSize(width: 304, height: 360),
+            visibleFrame: visibleFrame
+        )
+
+        XCTAssertEqual(frame, CGRect(x: 1416, y: 714, width: 304, height: 360))
     }
 }

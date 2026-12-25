@@ -1,5 +1,4 @@
 import AppKit
-import SwiftUI
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -9,6 +8,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private var _coordinator: WallpaperCoordinator?
     private var _updateManager: UpdateManager?
+    private var menuBarPanelController: MenuBarPanelController?
 
     var coordinator: WallpaperCoordinator? {
         guard !Self.isRunningTests else { return nil }
@@ -39,9 +39,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if coordinator.hideMenuBarIcon && !Self.wasLaunchedAsLoginItem() {
             coordinator.handleAppReopen()
         }
+        menuBarPanelController = MenuBarPanelController(
+            coordinator: coordinator,
+            updateManager: updateManager
+        )
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        menuBarPanelController?.stop()
+        menuBarPanelController = nil
         _updateManager?.stop()
         _coordinator?.stop()
     }
@@ -52,6 +58,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         coordinator.handleAppReopen()
         updateManager.checkIfInvokedIntervalElapsed()
+        menuBarPanelController?.openPanel()
         return true
     }
 
@@ -63,29 +70,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 @main
-struct MaskeradeApp: App {
-    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-
-    var body: some Scene {
-        MenuBarExtra(
-            "Maskerade",
-            systemImage: "rectangle.topthird.inset.filled",
-            isInserted: menuBarIconVisibilityBinding
-        ) {
-            if let coordinator = appDelegate.coordinator,
-               let updateManager = appDelegate.updateManager
-            {
-                MenuBarView(coordinator: coordinator, updateManager: updateManager)
-            }
-        }
-        .menuBarExtraStyle(.window)
-    }
-
+enum MaskeradeApp {
     @MainActor
-    private var menuBarIconVisibilityBinding: Binding<Bool> {
-        Binding(
-            get: { appDelegate.coordinator?.isMenuBarIconVisible ?? false },
-            set: { appDelegate.coordinator?.isMenuBarIconVisible = $0 }
-        )
+    static func main() {
+        let app = NSApplication.shared
+        let delegate = AppDelegate()
+        app.delegate = delegate
+        withExtendedLifetime(delegate) {
+            app.run()
+        }
     }
 }
