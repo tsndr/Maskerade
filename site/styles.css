@@ -369,73 +369,84 @@ button {
 }
 
 .hero-glow {
+  --glow-left-x: calc(50% - min(208px, 22vw));
+  --glow-right-x: calc(50% + min(208px, 22vw));
+  --glow-side-rx: min(540px, 60vw);
+  --glow-top-rx: min(500px, 55vw);
   position: absolute;
-  inset: -110px 50% auto;
-  width: min(1040px, 115vw);
-  height: 580px;
-  transform: translateX(-50%);
+  inset: -110px 0 auto;
+  height: 640px;
   pointer-events: none;
   opacity: var(--glow-opacity);
   background: radial-gradient(
-      52% 58% at 30% 42%,
+      var(--glow-side-rx) 336px at var(--glow-left-x) 244px,
       rgba(99, 102, 241, 0.42) 0%,
-      rgba(99, 102, 241, 0.16) 42%,
-      transparent 74%
+      rgba(99, 102, 241, 0.18) 36%,
+      rgba(99, 102, 241, 0.05) 58%,
+      transparent 78%
     ),
     radial-gradient(
-      52% 60% at 70% 48%,
+      var(--glow-side-rx) 348px at var(--glow-right-x) 278px,
       rgba(251, 113, 133, 0.34) 0%,
-      rgba(251, 113, 133, 0.12) 42%,
-      transparent 74%
+      rgba(251, 113, 133, 0.14) 36%,
+      rgba(251, 113, 133, 0.04) 58%,
+      transparent 78%
     ),
     radial-gradient(
-      48% 54% at 50% 24%,
+      var(--glow-top-rx) 313px at 50% 139px,
       rgba(56, 189, 248, 0.28) 0%,
-      rgba(56, 189, 248, 0.1) 42%,
-      transparent 72%
+      rgba(56, 189, 248, 0.11) 36%,
+      rgba(56, 189, 248, 0.03) 58%,
+      transparent 76%
     );
   transition: opacity 420ms ease;
 }
 
 .hero[data-hero-mood="daylight"] .hero-glow {
   background: radial-gradient(
-      52% 58% at 30% 42%,
+      var(--glow-side-rx) 336px at var(--glow-left-x) 244px,
       rgba(96, 165, 250, 0.4) 0%,
-      rgba(96, 165, 250, 0.14) 42%,
-      transparent 74%
+      rgba(96, 165, 250, 0.16) 36%,
+      rgba(96, 165, 250, 0.04) 58%,
+      transparent 78%
     ),
     radial-gradient(
-      52% 60% at 70% 48%,
+      var(--glow-side-rx) 348px at var(--glow-right-x) 278px,
       rgba(129, 140, 248, 0.34) 0%,
-      rgba(129, 140, 248, 0.12) 42%,
-      transparent 74%
+      rgba(129, 140, 248, 0.14) 36%,
+      rgba(129, 140, 248, 0.04) 58%,
+      transparent 78%
     ),
     radial-gradient(
-      48% 54% at 50% 24%,
+      var(--glow-top-rx) 313px at 50% 139px,
       rgba(186, 230, 253, 0.32) 0%,
-      rgba(186, 230, 253, 0.12) 42%,
-      transparent 72%
+      rgba(186, 230, 253, 0.13) 36%,
+      rgba(186, 230, 253, 0.03) 58%,
+      transparent 76%
     );
 }
 
 .hero[data-hero-mood="solar"] .hero-glow {
   background: radial-gradient(
-      52% 58% at 30% 42%,
+      var(--glow-side-rx) 336px at var(--glow-left-x) 244px,
       rgba(251, 146, 60, 0.38) 0%,
-      rgba(251, 146, 60, 0.14) 42%,
-      transparent 74%
+      rgba(251, 146, 60, 0.16) 36%,
+      rgba(251, 146, 60, 0.04) 58%,
+      transparent 78%
     ),
     radial-gradient(
-      52% 60% at 70% 48%,
+      var(--glow-side-rx) 348px at var(--glow-right-x) 278px,
       rgba(251, 113, 133, 0.36) 0%,
-      rgba(251, 113, 133, 0.12) 42%,
-      transparent 74%
+      rgba(251, 113, 133, 0.14) 36%,
+      rgba(251, 113, 133, 0.04) 58%,
+      transparent 78%
     ),
     radial-gradient(
-      48% 54% at 50% 24%,
+      var(--glow-top-rx) 313px at 50% 139px,
       rgba(167, 139, 250, 0.3) 0%,
-      rgba(167, 139, 250, 0.11) 42%,
-      transparent 72%
+      rgba(167, 139, 250, 0.12) 36%,
+      rgba(167, 139, 250, 0.03) 58%,
+      transparent 76%
     );
 }
 

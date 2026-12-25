@@ -1500,6 +1500,10 @@ test("site static security, integrity, and accessibility checks", () => {
   const css = fs.readFileSync(path.join(SITE_DIR, "styles.css"), "utf8");
   assert.doesNotMatch(css, /feTurbulence/, "Expensive SVG feTurbulence filter should be removed");
   assert.doesNotMatch(css, /filter:\s*blur\(56px\)/, "Expensive hero blur filter should be removed");
+  const heroGlowMatch = css.match(/\.hero-glow\s*\{([^}]+)\}/);
+  assert.ok(heroGlowMatch, "Missing .hero-glow rule");
+  assert.match(heroGlowMatch[1], /inset:\s*-110px\s+0\s+auto;/, ".hero-glow should span full hero width so gradients are not clipped");
+  assert.doesNotMatch(heroGlowMatch[1], /\bwidth:/, ".hero-glow should not constrain width and clip radial gradients");
   assert.match(css, /@media\s*\(forced-colors:\s*active\)/, "Missing forced-colors support");
   assert.match(css, /animation-iteration-count:\s*1\s*!important/, "Reduced motion should cap animation iterations");
   assert.doesNotMatch(css, /\u2014/, "Em dash found in site/styles.css");
