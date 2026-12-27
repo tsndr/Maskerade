@@ -31,7 +31,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/popover-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/popover-light.png">
-    <img src="docs/assets/popover-dark.png" width="560" height="500" alt="Maskerade menu bar popover">
+    <img src="docs/assets/popover-dark.png" width="560" height="532" alt="Maskerade menu bar popover">
   </picture>
 </p>
 

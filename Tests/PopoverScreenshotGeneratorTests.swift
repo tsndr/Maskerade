@@ -125,12 +125,13 @@ final class PopoverScreenshotGeneratorTests: XCTestCase {
         isDark: Bool,
         outputURL: URL
     ) throws {
-        let canvasSize = NSSize(width: 560, height: 500)
+        let canvasSize = NSSize(width: 560, height: 532)
         let canvasView = PopoverShowcaseCanvas(
             coordinator: coordinator,
             updateManager: .makePreview(),
             backgroundImage: backgroundImage,
-            isDark: isDark
+            isDark: isDark,
+            canvasSize: canvasSize
         )
         .frame(width: canvasSize.width, height: canvasSize.height)
         .environment(\.colorScheme, isDark ? .dark : .light)
@@ -326,10 +327,17 @@ private final class KeyableWindow: NSWindow {
 }
 
 private struct PopoverShowcaseCanvas: View {
+    private static let menuBarHeight: CGFloat = 28
+
     var coordinator: WallpaperCoordinator
     var updateManager: UpdateManager
     var backgroundImage: NSImage
     var isDark: Bool
+    var canvasSize: NSSize
+
+    private var wallpaperHeight: CGFloat {
+        canvasSize.height - Self.menuBarHeight
+    }
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -340,7 +348,7 @@ private struct PopoverShowcaseCanvas: View {
             Image(nsImage: backgroundImage)
                 .resizable()
                 .aspectRatio(contentMode: .fill)
-                .frame(width: 560, height: 472)
+                .frame(width: canvasSize.width, height: wallpaperHeight)
                 .clipped()
                 .clipShape(
                     UnevenRoundedRectangle(
@@ -351,7 +359,7 @@ private struct PopoverShowcaseCanvas: View {
                         style: .continuous
                     )
                 )
-                .padding(.top, 28)
+                .padding(.top, Self.menuBarHeight)
 
             // Pure black macOS menu bar strip.
             HStack(spacing: 12) {
@@ -388,7 +396,7 @@ private struct PopoverShowcaseCanvas: View {
                     .foregroundStyle(.white)
             }
             .padding(.trailing, 14)
-            .frame(width: 560, height: 28)
+            .frame(width: canvasSize.width, height: Self.menuBarHeight)
 
             // Native-style frosted popover centered under the Maskerade menu bar icon.
             MenuBarView(coordinator: coordinator, updateManager: updateManager)
@@ -397,7 +405,7 @@ private struct PopoverShowcaseCanvas: View {
                         Image(nsImage: backgroundImage)
                             .resizable()
                             .aspectRatio(contentMode: .fill)
-                            .frame(width: 560, height: 472)
+                            .frame(width: canvasSize.width, height: wallpaperHeight)
                             .offset(x: -34, y: -8)
                             .blur(radius: 28)
                         (isDark
@@ -416,7 +424,7 @@ private struct PopoverShowcaseCanvas: View {
                 .shadow(color: Color.black.opacity(isDark ? 0.50 : 0.24), radius: 24, x: 0, y: 12)
                 .offset(x: 34, y: 36)
         }
-        .frame(width: 560, height: 500)
+        .frame(width: canvasSize.width, height: canvasSize.height)
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 }
