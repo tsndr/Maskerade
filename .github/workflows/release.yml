@@ -162,9 +162,12 @@ jobs:
 
           KEYCHAIN_PATH="${RUNNER_TEMP}/build-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.keychain-db"
           SAVED_KEYCHAINS_FILE="${RUNNER_TEMP}/saved-keychains-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.txt"
+          SAVED_DEFAULT_KEYCHAIN_FILE="${RUNNER_TEMP}/saved-default-keychain-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.txt"
           KEYCHAIN_PASSWORD="$(openssl rand -base64 32)"
           CERT_PATH="${RUNNER_TEMP}/developer-id-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.p12"
-          trap 'rm -f "$CERT_PATH"' EXIT
+          DEV_ID_G2_CERT_PATH="${RUNNER_TEMP}/DeveloperIDG2CA-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.cer"
+          DEV_ID_G2_SHA256="f16cd3c54c7f83cea4bf1a3e6a0819c8aaa8e4a1528fd144715f350643d2df3a"
+          trap 'rm -f "$CERT_PATH" "$DEV_ID_G2_CERT_PATH"' EXIT
 
           : > "$SAVED_KEYCHAINS_FILE"
           while IFS= read -r line; do
@@ -172,14 +175,34 @@ jobs:
             [[ -n "$kc" && "$kc" != "$KEYCHAIN_PATH" ]] && printf '%s\n' "$kc" >> "$SAVED_KEYCHAINS_FILE"
           done < <(security list-keychains -d user)
 
+          SAVED_DEFAULT_KEYCHAIN="$(security default-keychain -d user 2>/dev/null | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//' || true)"
+          if [[ -n "$SAVED_DEFAULT_KEYCHAIN" && "$SAVED_DEFAULT_KEYCHAIN" != "$KEYCHAIN_PATH" ]]; then
+            printf '%s\n' "$SAVED_DEFAULT_KEYCHAIN" > "$SAVED_DEFAULT_KEYCHAIN_FILE"
+          else
+            : > "$SAVED_DEFAULT_KEYCHAIN_FILE"
+          fi
+
           printf '%s' "$APPLE_CERTIFICATE_BASE64" | base64 --decode > "$CERT_PATH"
           chmod 600 "$CERT_PATH"
+
+          # Import Apple's Developer ID G2 intermediate CA into the isolated keychain so codesign
+          # can always build the chain to Apple Root CA even when login.keychain-db is excluded.
+          curl --fail --silent --show-error --location \
+            --retry 3 --connect-timeout 10 --max-time 30 \
+            --output "$DEV_ID_G2_CERT_PATH" \
+            "https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer"
+          ACTUAL_G2_SHA256="$(shasum -a 256 "$DEV_ID_G2_CERT_PATH" | awk '{print $1}')"
+          if [[ "$ACTUAL_G2_SHA256" != "$DEV_ID_G2_SHA256" ]]; then
+            echo "::error::DeveloperIDG2CA.cer SHA-256 mismatch: expected '${DEV_ID_G2_SHA256}', got '${ACTUAL_G2_SHA256}'"
+            exit 1
+          fi
 
           security delete-keychain "$KEYCHAIN_PATH" 2>/dev/null || true
           rm -f "$KEYCHAIN_PATH"
           security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
           security set-keychain-settings -lut 1800 "$KEYCHAIN_PATH"
           security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security add-certificates -k "$KEYCHAIN_PATH" "$DEV_ID_G2_CERT_PATH"
           security import "$CERT_PATH" \
             -P "$APPLE_CERTIFICATE_PASSWORD" \
             -T /usr/bin/codesign \
@@ -189,6 +212,14 @@ jobs:
             -k "$KEYCHAIN_PATH"
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
           security list-keychains -d user -s "$KEYCHAIN_PATH"
+          security default-keychain -d user -s "$KEYCHAIN_PATH"
+
+          VALID_IDENTITIES="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH")"
+          printf '%s\n' "$VALID_IDENTITIES"
+          if ! printf '%s\n' "$VALID_IDENTITIES" | grep -Fq "$DEVELOPER_ID_APPLICATION"; then
+            echo "::error::Signing identity is missing or untrusted in temporary keychain."
+            exit 1
+          fi
 
           API_KEY_PATH=""
           if [[ -n "$APP_STORE_CONNECT_API_KEY_BASE64" ]]; then
@@ -259,7 +290,9 @@ jobs:
         run: |
           KEYCHAIN_PATH="${RUNNER_TEMP}/build-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.keychain-db"
           SAVED_KEYCHAINS_FILE="${RUNNER_TEMP}/saved-keychains-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.txt"
+          SAVED_DEFAULT_KEYCHAIN_FILE="${RUNNER_TEMP}/saved-default-keychain-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.txt"
           CERT_PATH="${RUNNER_TEMP}/developer-id-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.p12"
+          DEV_ID_G2_CERT_PATH="${RUNNER_TEMP}/DeveloperIDG2CA-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.cer"
           API_KEY_PATH="${RUNNER_TEMP}/AuthKey-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.p8"
 
           if [[ -f "$SAVED_KEYCHAINS_FILE" ]]; then
@@ -273,8 +306,16 @@ jobs:
               security list-keychains -d user -s "${HOME}/Library/Keychains/login.keychain-db" || true
             fi
           fi
+          if [[ -f "$SAVED_DEFAULT_KEYCHAIN_FILE" ]]; then
+            RESTORE_DEFAULT_KEYCHAIN="$(head -n 1 "$SAVED_DEFAULT_KEYCHAIN_FILE" || true)"
+            if [[ -n "$RESTORE_DEFAULT_KEYCHAIN" ]]; then
+              security default-keychain -d user -s "$RESTORE_DEFAULT_KEYCHAIN" || true
+            elif [[ -f "${HOME}/Library/Keychains/login.keychain-db" ]]; then
+              security default-keychain -d user -s "${HOME}/Library/Keychains/login.keychain-db" || true
+            fi
+          fi
           security delete-keychain "$KEYCHAIN_PATH" 2>/dev/null || true
-          rm -f "$KEYCHAIN_PATH" "$API_KEY_PATH" "$CERT_PATH" "$SAVED_KEYCHAINS_FILE"
+          rm -f "$KEYCHAIN_PATH" "$API_KEY_PATH" "$CERT_PATH" "$DEV_ID_G2_CERT_PATH" "$SAVED_KEYCHAINS_FILE" "$SAVED_DEFAULT_KEYCHAIN_FILE"
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
