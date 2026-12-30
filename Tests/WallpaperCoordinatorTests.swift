@@ -146,6 +146,20 @@ private final class MockWallpaperApplier: WallpaperApplying, Sendable {
     struct ApplyCall: Equatable, Sendable {
         let displayAssignments: [String: DisplayWallpaperAssignment]
         let force: Bool
+        let preferSmoothApply: Bool
+        let activeSpaces: ActiveSpaceSnapshot?
+
+        init(
+            displayAssignments: [String: DisplayWallpaperAssignment],
+            force: Bool,
+            preferSmoothApply: Bool = false,
+            activeSpaces: ActiveSpaceSnapshot? = nil
+        ) {
+            self.displayAssignments = displayAssignments
+            self.force = force
+            self.preferSmoothApply = preferSmoothApply
+            self.activeSpaces = activeSpaces
+        }
 
         var assignments: [String: URL] {
             displayAssignments.compactMapValues(\.primaryURL)
@@ -219,10 +233,19 @@ private final class MockWallpaperApplier: WallpaperApplying, Sendable {
 
     func applyAllSpaces(
         assignments: [String: DisplayWallpaperAssignment],
-        force: Bool
+        force: Bool,
+        preferSmoothApply: Bool,
+        activeSpaces: ActiveSpaceSnapshot?
     ) async -> WallpaperApplyMode {
         state.withLock { state in
-            state.applyCalls.append(ApplyCall(displayAssignments: assignments, force: force))
+            state.applyCalls.append(
+                ApplyCall(
+                    displayAssignments: assignments,
+                    force: force,
+                    preferSmoothApply: preferSmoothApply,
+                    activeSpaces: activeSpaces
+                )
+            )
             if state.setsBackupOnApply {
                 state.hasBackup = true
             }
@@ -1704,5 +1727,60 @@ final class WallpaperCoordinatorTests: XCTestCase {
             )) ?? []
             return items.isEmpty
         }
+    }
+
+    @MainActor
+    func testStartAndDisplayChangePreferSmoothApplyWhileImportAndRefreshUseFullApply() async throws {
+        let displayA = TestHelpers.makeDisplay(id: 1, uuid: "DISP-A", name: "Built-in", isBuiltIn: true, isPrimary: true)
+        let displayB = TestHelpers.makeDisplay(id: 2, uuid: "DISP-B", name: "External")
+
+        let harness = try makeHarness(displays: [displayA])
+        defer { harness.cleanup() }
+
+        let imgURL = harness.tempDir.appendingPathComponent("smooth.png")
+        try TestHelpers.writePNG(to: imgURL)
+
+        // Explicit import must use full apply (preferSmoothApply == false).
+        harness.coordinator.importWallpapers(from: [imgURL], append: false, for: .allDisplays)
+        await TestHelpers.assertEventually("Import should apply") {
+            !harness.coordinator.isSyncing && harness.applier.applyCalls.count == 1
+        }
+        XCTAssertEqual(harness.applier.applyCalls[0].preferSmoothApply, false)
+
+        // Explicit refresh must use full forced apply (preferSmoothApply == false, force == true).
+        harness.coordinator.refreshNow()
+        await TestHelpers.assertEventually("Refresh should apply") {
+            !harness.coordinator.isSyncing && harness.applier.applyCalls.count == 2
+        }
+        XCTAssertEqual(harness.applier.applyCalls[1].force, true)
+        XCTAssertEqual(harness.applier.applyCalls[1].preferSmoothApply, false)
+
+        // Startup reconcile must prefer smooth apply (preferSmoothApply == true).
+        let freshApplier = MockWallpaperApplier()
+        let freshCoordinator = WallpaperCoordinator(
+            sourceStore: harness.store,
+            renderer: harness.renderer,
+            applier: freshApplier,
+            displayInspector: harness.inspector,
+            loginItemManager: harness.loginItemManager,
+            userDefaults: harness.userDefaults
+        )
+        defer { freshCoordinator.stop() }
+
+        freshCoordinator.start()
+        await TestHelpers.assertEventually("Startup reconcile should apply") {
+            freshApplier.applyCalls.count == 1
+        }
+        XCTAssertEqual(freshApplier.applyCalls[0].force, false)
+        XCTAssertEqual(freshApplier.applyCalls[0].preferSmoothApply, true)
+
+        // Display connect notification must also prefer smooth apply (preferSmoothApply == true).
+        harness.inspector.displays = [displayA, displayB]
+        NotificationCenter.default.post(name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        await TestHelpers.assertEventually("Display connect reconcile should apply", timeout: .seconds(3)) {
+            freshApplier.applyCalls.count == 2
+        }
+        XCTAssertEqual(freshApplier.applyCalls[1].force, false)
+        XCTAssertEqual(freshApplier.applyCalls[1].preferSmoothApply, true)
     }
 }

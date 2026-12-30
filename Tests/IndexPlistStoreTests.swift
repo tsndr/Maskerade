@@ -821,6 +821,146 @@ final class IndexPlistStoreTests: XCTestCase {
         XCTAssertEqual(permsAfterRestore, 0o600)
     }
 
+    func testIsInSyncIgnoresDeadHistoricalAndOtherDisplaySpacesWhenActiveSpacesProvided() throws {
+        let builtInURL = URL(fileURLWithPath: "/tmp/builtin.png")
+        let externalURL = URL(fileURLWithPath: "/tmp/external.png")
+        let staleURL = URL(fileURLWithPath: "/System/Library/Old.heic")
+
+        let builtInEntry = try makeEntry(url: builtInURL)
+        let externalEntry = try makeEntry(url: externalURL)
+        let staleEntry = try makeEntry(url: staleURL)
+
+        let rootFixture: [String: Any] = [
+            "SystemDefault": staleEntry,
+            "AllSpacesAndDisplays": [
+                "Type": "idle",
+                "Idle": try makeDesktopPayload(url: staleURL),
+            ],
+            "Displays": [
+                "UUID-BUILTIN": builtInEntry,
+                "UUID-EXTERNAL": externalEntry,
+            ],
+            "Spaces": [
+                "SPACE-BUILTIN-LIVE": [
+                    "Default": builtInEntry,
+                    "Displays": [
+                        "UUID-BUILTIN": builtInEntry,
+                    ],
+                ],
+                "SPACE-EXTERNAL-LIVE": [
+                    "Default": externalEntry,
+                    "Displays": [
+                        "UUID-EXTERNAL": externalEntry,
+                    ],
+                ],
+                // Dead fullscreen space that was never populated for UUID-EXTERNAL or UUID-BUILTIN.
+                "SPACE-DEAD-FULLSCREEN": [
+                    "Default": staleEntry,
+                    "Displays": [
+                        "UUID-OTHER": staleEntry,
+                    ],
+                ],
+            ],
+        ]
+        try writeRawPlist(rootFixture)
+
+        let store = IndexPlistStore(plistURL: plistURL)
+        let assignments: [String: URL] = [
+            "UUID-BUILTIN": builtInURL,
+            "UUID-EXTERNAL": externalURL,
+        ]
+
+        // Without activeSpaces, dead spaces cause isInSync to return false.
+        XCTAssertFalse(try store.isInSync(assignments: assignments))
+
+        // With activeSpaces scoped per display, dead and other-display spaces are ignored.
+        let activeSpaces = ActiveSpaceSnapshot(
+            allSpaceUUIDs: ["SPACE-BUILTIN-LIVE", "SPACE-EXTERNAL-LIVE", "SPACE-NOT-IN-PLIST"],
+            spaceUUIDsByDisplay: [
+                "UUID-BUILTIN": ["SPACE-BUILTIN-LIVE"],
+                "UUID-EXTERNAL": ["SPACE-EXTERNAL-LIVE", "SPACE-NOT-IN-PLIST"],
+            ],
+            screensHaveSeparateSpaces: true
+        )
+        XCTAssertTrue(try store.isInSync(assignments: assignments, activeSpaces: activeSpaces))
+        XCTAssertEqual(
+            try store.apply(assignments: assignments, force: false, activeSpaces: activeSpaces),
+            .alreadyInSync
+        )
+    }
+
+    func testInspectSyncStateDistinguishesAlreadyInSyncSmoothEligibleAndRequiresUpdate() throws {
+        let lockURL = URL(fileURLWithPath: "/System/Library/Lock.heic")
+        let builtInURL = URL(fileURLWithPath: "/tmp/builtin.png")
+        let externalURL = URL(fileURLWithPath: "/tmp/external.png")
+        let shuffleA = URL(fileURLWithPath: "/tmp/shuffle_a.png")
+        let shuffleB = URL(fileURLWithPath: "/tmp/shuffle_b.png")
+        let linkedEntry = try makeLinkedEntry(url: lockURL)
+
+        let rootFixture: [String: Any] = [
+            "AllSpacesAndDisplays": linkedEntry,
+            "SystemDefault": linkedEntry,
+            "Displays": [
+                "UUID-BUILTIN": linkedEntry,
+            ],
+            "Spaces": [
+                "SPACE-1": [
+                    "Default": linkedEntry,
+                    "Displays": [
+                        "UUID-BUILTIN": linkedEntry,
+                    ],
+                ],
+            ],
+        ]
+        try writeRawPlist(rootFixture)
+
+        let store = IndexPlistStore(plistURL: plistURL)
+        let builtInOnly: [String: DisplayWallpaperAssignment] = [
+            "UUID-BUILTIN": .single(builtInURL),
+        ]
+
+        // Before first apply (no backup + AllSpacesAndDisplays linked): requiresIndexUpdate.
+        XCTAssertEqual(try store.inspectSyncState(assignments: builtInOnly), .requiresIndexUpdate)
+
+        // Apply once to create backup and demote AllSpacesAndDisplays.
+        XCTAssertEqual(try store.apply(assignments: builtInOnly, force: false), .updated)
+        XCTAssertEqual(try store.inspectSyncState(assignments: builtInOnly), .alreadyInSync)
+
+        // Connecting a new single-image external display is smoothApplyEligible.
+        let dualSingle: [String: DisplayWallpaperAssignment] = [
+            "UUID-BUILTIN": .single(builtInURL),
+            "UUID-EXTERNAL": .single(externalURL),
+        ]
+        XCTAssertEqual(
+            try store.inspectSyncState(assignments: dualSingle),
+            .smoothApplyEligible(outOfSyncDisplayUUIDs: ["UUID-EXTERNAL"])
+        )
+
+        // Connecting a new display with native shuffle requiresIndexUpdate.
+        let externalShuffle: [String: DisplayWallpaperAssignment] = [
+            "UUID-BUILTIN": .single(builtInURL),
+            "UUID-EXTERNAL": .shuffle(
+                urls: [shuffleA, shuffleB],
+                settings: ShuffleSettings(interval: .every30Minutes, order: .sequential)
+            ),
+        ]
+        XCTAssertEqual(try store.inspectSyncState(assignments: externalShuffle), .requiresIndexUpdate)
+
+        // Once external shuffle is synced, an out-of-sync single display is still smoothApplyEligible.
+        XCTAssertEqual(try store.apply(assignments: externalShuffle, force: false), .updated)
+        let mixedOutOfSync: [String: DisplayWallpaperAssignment] = [
+            "UUID-BUILTIN": .single(URL(fileURLWithPath: "/tmp/builtin_new_res.png")),
+            "UUID-EXTERNAL": .shuffle(
+                urls: [shuffleA, shuffleB],
+                settings: ShuffleSettings(interval: .every30Minutes, order: .sequential)
+            ),
+        ]
+        XCTAssertEqual(
+            try store.inspectSyncState(assignments: mixedOutOfSync),
+            .smoothApplyEligible(outOfSyncDisplayUUIDs: ["UUID-BUILTIN"])
+        )
+    }
+
     // MARK: - Helpers
 
     private func writeRawPlist(_ root: [String: Any]) throws {

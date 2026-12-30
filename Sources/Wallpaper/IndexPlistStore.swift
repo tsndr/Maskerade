@@ -6,6 +6,12 @@ enum IndexPlistApplyOutcome: Equatable, Sendable {
     case updated
 }
 
+enum IndexPlistSyncState: Equatable, Sendable {
+    case alreadyInSync
+    case smoothApplyEligible(outOfSyncDisplayUUIDs: Set<String>)
+    case requiresIndexUpdate
+}
+
 enum IndexPlistStoreError: LocalizedError, Equatable, Sendable {
     case plistNotFound(URL)
     case unreadablePlist(URL)
@@ -73,31 +79,87 @@ struct IndexPlistStore: Sendable {
         let durationLow: UInt64?
     }
 
-    func isInSync(assignments: [String: URL]) throws -> Bool {
-        try isInSync(assignments: assignments.mapValues { .single($0) })
+    func isInSync(
+        assignments: [String: URL],
+        activeSpaces: ActiveSpaceSnapshot? = nil
+    ) throws -> Bool {
+        try isInSync(assignments: assignments.mapValues { .single($0) }, activeSpaces: activeSpaces)
     }
 
-    func isInSync(assignments: [String: DisplayWallpaperAssignment]) throws -> Bool {
+    func isInSync(
+        assignments: [String: DisplayWallpaperAssignment],
+        activeSpaces: ActiveSpaceSnapshot? = nil
+    ) throws -> Bool {
         let normalized = IndexPlistCodec.normalizeAssignments(assignments)
         guard !normalized.isEmpty else { return true }
         let (root, _) = try loadRootDictionary()
-        return try IndexPlistCodec.isInSync(root: root, normalizedAssignments: normalized)
+        return try IndexPlistCodec.isInSync(
+            root: root,
+            normalizedAssignments: normalized,
+            activeSpaces: activeSpaces
+        )
     }
 
-    func apply(assignments: [String: URL], force: Bool = false) throws -> IndexPlistApplyOutcome {
-        try apply(assignments: assignments.mapValues { .single($0) }, force: force)
+    func inspectSyncState(
+        assignments: [String: DisplayWallpaperAssignment],
+        activeSpaces: ActiveSpaceSnapshot? = nil
+    ) throws -> IndexPlistSyncState {
+        let normalized = IndexPlistCodec.normalizeAssignments(assignments)
+        guard !normalized.isEmpty else { return .alreadyInSync }
+
+        let (root, _) = try loadRootDictionary()
+        let outOfSync = try IndexPlistCodec.outOfSyncDisplayUUIDs(
+            root: root,
+            normalizedAssignments: normalized,
+            activeSpaces: activeSpaces
+        )
+        let allSpacesDemoted = IndexPlistCodec.isAllSpacesDemoted(root: root)
+
+        if allSpacesDemoted && outOfSync.isEmpty {
+            return .alreadyInSync
+        }
+
+        guard IndexPlistCodec.hasValidRootSchema(root) else {
+            throw IndexPlistStoreError.invalidSchema("Missing SystemDefault, Displays, or Spaces")
+        }
+
+        if hasBackup,
+           allSpacesDemoted,
+           outOfSync.allSatisfy({ normalized[$0]?.isShuffle == false })
+        {
+            return .smoothApplyEligible(outOfSyncDisplayUUIDs: outOfSync)
+        }
+
+        return .requiresIndexUpdate
+    }
+
+    func apply(
+        assignments: [String: URL],
+        force: Bool = false,
+        activeSpaces: ActiveSpaceSnapshot? = nil
+    ) throws -> IndexPlistApplyOutcome {
+        try apply(
+            assignments: assignments.mapValues { .single($0) },
+            force: force,
+            activeSpaces: activeSpaces
+        )
     }
 
     func apply(
         assignments: [String: DisplayWallpaperAssignment],
-        force: Bool = false
+        force: Bool = false,
+        activeSpaces: ActiveSpaceSnapshot? = nil
     ) throws -> IndexPlistApplyOutcome {
         let normalized = IndexPlistCodec.normalizeAssignments(assignments)
         guard !normalized.isEmpty else { return .alreadyInSync }
 
         let (root, rawData) = try loadRootDictionary()
 
-        if !force, try IndexPlistCodec.isInSync(root: root, normalizedAssignments: normalized) {
+        if !force, try IndexPlistCodec.isInSync(
+            root: root,
+            normalizedAssignments: normalized,
+            activeSpaces: activeSpaces
+        ) {
             return .alreadyInSync
         }
 

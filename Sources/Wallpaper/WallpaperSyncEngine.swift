@@ -3,6 +3,7 @@ import Foundation
 enum ActiveSpaceCatchUpResult: Equatable, Sendable {
     case upToDate
     case needsReconcile
+    case needsIndexSync
 }
 
 struct SyncReconcileOutcome: Sendable {
@@ -79,6 +80,8 @@ final class WallpaperSyncEngine {
         previousStates: [String: DisplaySyncState],
         forceRender: Bool,
         forceApply: Bool,
+        preferSmoothApply: Bool = false,
+        activeSpaces: ActiveSpaceSnapshot? = nil,
         shouldTriggerFallbackLogin: Bool,
         onRenderStarting: @MainActor (Set<String>) -> Void
     ) async -> SyncReconcileOutcome? {
@@ -236,7 +239,12 @@ final class WallpaperSyncEngine {
             )
         }
 
-        let applyMode = await applier.applyAllSpaces(assignments: assignments, force: forceApply)
+        let applyMode = await applier.applyAllSpaces(
+            assignments: assignments,
+            force: forceApply,
+            preferSmoothApply: preferSmoothApply,
+            activeSpaces: activeSpaces
+        )
         guard !Task.isCancelled else {
             if upscaledFlagsChanged {
                 saveUpscaledFlags(upscaledFlags)
@@ -401,7 +409,7 @@ final class WallpaperSyncEngine {
         }
 
         let displaysNeedingSync = applyCatchUp(assignments: assignments, isFallbackMode: isFallbackMode)
-        return displaysNeedingSync.isEmpty ? .upToDate : .needsReconcile
+        return displaysNeedingSync.isEmpty ? .upToDate : .needsIndexSync
     }
 
     func handleWake() {

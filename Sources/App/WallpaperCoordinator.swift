@@ -221,6 +221,7 @@ final class WallpaperCoordinator {
             scheduleReconcile(
                 forceRender: false,
                 forceApply: false,
+                preferSmoothApply: true,
                 showSyncing: false,
                 prenormalizedDisplays: normalized
             )
@@ -433,6 +434,7 @@ final class WallpaperCoordinator {
                 generation: generation,
                 forceRender: false,
                 forceApply: false,
+                preferSmoothApply: false,
                 showSyncing: true,
                 prenormalizedDisplays: nil,
                 preserveStatusMessage: skipWarning
@@ -483,7 +485,12 @@ final class WallpaperCoordinator {
     func refreshNow() {
         refreshLoginItemState()
         updateHasBackup(syncEngine.hasBackup)
-        scheduleReconcile(forceRender: true, forceApply: true, showSyncing: true)
+        scheduleReconcile(
+            forceRender: true,
+            forceApply: true,
+            preferSmoothApply: false,
+            showSyncing: true
+        )
     }
 
     func setLaunchAtLogin(_ enabled: Bool) {
@@ -512,6 +519,7 @@ final class WallpaperCoordinator {
             generation: generation,
             forceRender: force,
             forceApply: force,
+            preferSmoothApply: false,
             showSyncing: false,
             prenormalizedDisplays: prenormalized
         )
@@ -554,6 +562,7 @@ final class WallpaperCoordinator {
                 generation: generation,
                 forceRender: false,
                 forceApply: forceApply,
+                preferSmoothApply: false,
                 showSyncing: true,
                 prenormalizedDisplays: nil
             )
@@ -573,18 +582,30 @@ final class WallpaperCoordinator {
             }
             guard hasStarted, !Task.isCancelled, activeOperationKind == nil else { return }
             if !library.isEmpty {
-                await runReconcileOperation(forceRender: false, forceApply: false, showSyncing: false)
+                await runReconcileOperation(
+                    forceRender: false,
+                    forceApply: false,
+                    preferSmoothApply: true,
+                    showSyncing: false
+                )
             } else {
                 updateDisplays(normalizeDisplays(displayInspector.connectedDisplays()).uiDisplays)
             }
         case .reconcile, nil:
-            await runReconcileOperation(forceRender: false, forceApply: false, showSyncing: false)
+            await runReconcileOperation(
+                forceRender: false,
+                forceApply: false,
+                preferSmoothApply: true,
+                showSyncing: false
+            )
         }
     }
 
     private func scheduleReconcile(
         forceRender: Bool,
         forceApply: Bool,
+        preferSmoothApply: Bool = false,
+        scopeToActiveSpaces: Bool = true,
         showSyncing: Bool = false,
         prenormalizedDisplays: NormalizedDisplays? = nil
     ) {
@@ -601,6 +622,8 @@ final class WallpaperCoordinator {
                 generation: generation,
                 forceRender: forceRender,
                 forceApply: forceApply,
+                preferSmoothApply: preferSmoothApply,
+                scopeToActiveSpaces: scopeToActiveSpaces,
                 showSyncing: showSyncing,
                 prenormalizedDisplays: prenormalizedDisplays
             )
@@ -611,6 +634,8 @@ final class WallpaperCoordinator {
     private func runReconcileOperation(
         forceRender: Bool,
         forceApply: Bool,
+        preferSmoothApply: Bool = false,
+        scopeToActiveSpaces: Bool = true,
         showSyncing: Bool,
         prenormalizedDisplays: NormalizedDisplays? = nil
     ) async {
@@ -627,6 +652,8 @@ final class WallpaperCoordinator {
                 generation: generation,
                 forceRender: forceRender,
                 forceApply: forceApply,
+                preferSmoothApply: preferSmoothApply,
+                scopeToActiveSpaces: scopeToActiveSpaces,
                 showSyncing: showSyncing,
                 prenormalizedDisplays: prenormalizedDisplays
             )
@@ -699,6 +726,8 @@ final class WallpaperCoordinator {
         generation: Int,
         forceRender: Bool,
         forceApply: Bool,
+        preferSmoothApply: Bool,
+        scopeToActiveSpaces: Bool = true,
         showSyncing: Bool,
         prenormalizedDisplays: NormalizedDisplays?,
         preserveStatusMessage: String? = nil
@@ -767,12 +796,17 @@ final class WallpaperCoordinator {
 
         let currentLibrary = library
         let shouldTriggerFallbackLogin = !didRunFallbackLoginTrigger
+        let activeSpaces = scopeToActiveSpaces
+            ? displayInspector.activeSpaces(for: normalized.reconcilableDisplays)
+            : nil
         let outcome = await syncEngine.reconcile(
             library: currentLibrary,
             normalized: normalized,
             previousStates: previousStates,
             forceRender: forceRender,
             forceApply: forceApply,
+            preferSmoothApply: preferSmoothApply,
+            activeSpaces: activeSpaces,
             shouldTriggerFallbackLogin: shouldTriggerFallbackLogin
         ) { [weak self] displayUUIDs in
             guard let self, self.syncGeneration == generation else { return }
@@ -826,8 +860,25 @@ final class WallpaperCoordinator {
             return
         }
 
-        if result == .needsReconcile {
-            scheduleReconcile(forceRender: false, forceApply: false, showSyncing: false)
+        switch result {
+        case .upToDate:
+            break
+        case .needsReconcile:
+            scheduleReconcile(
+                forceRender: false,
+                forceApply: false,
+                preferSmoothApply: true,
+                scopeToActiveSpaces: true,
+                showSyncing: false
+            )
+        case .needsIndexSync:
+            scheduleReconcile(
+                forceRender: false,
+                forceApply: false,
+                preferSmoothApply: false,
+                scopeToActiveSpaces: false,
+                showSyncing: false
+            )
         }
     }
 

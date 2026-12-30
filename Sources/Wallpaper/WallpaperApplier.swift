@@ -11,19 +11,42 @@ enum WallpaperApplyMode: Equatable, Sendable {
 
 protocol WallpaperApplying: Sendable {
     var hasBackup: Bool { get }
-    func applyAllSpaces(assignments: [String: DisplayWallpaperAssignment], force: Bool) async -> WallpaperApplyMode
+    func applyAllSpaces(
+        assignments: [String: DisplayWallpaperAssignment],
+        force: Bool,
+        preferSmoothApply: Bool,
+        activeSpaces: ActiveSpaceSnapshot?
+    ) async -> WallpaperApplyMode
     @MainActor func catchUpActiveSpace(assignments: [String: DisplayWallpaperAssignment], force: Bool) -> Set<String>
     @MainActor func applyActiveSpace(assignments: [String: URL], force: Bool) -> Set<String>
     func restoreBackup() async throws
 }
 
 extension WallpaperApplying {
-    func applyAllSpaces(assignments: [String: DisplayWallpaperAssignment]) async -> WallpaperApplyMode {
-        await applyAllSpaces(assignments: assignments, force: false)
+    func applyAllSpaces(
+        assignments: [String: DisplayWallpaperAssignment],
+        force: Bool = false
+    ) async -> WallpaperApplyMode {
+        await applyAllSpaces(
+            assignments: assignments,
+            force: force,
+            preferSmoothApply: false,
+            activeSpaces: nil
+        )
     }
 
-    func applyAllSpaces(assignments: [String: URL], force: Bool = false) async -> WallpaperApplyMode {
-        await applyAllSpaces(assignments: assignments.mapValues { .single($0) }, force: force)
+    func applyAllSpaces(
+        assignments: [String: URL],
+        force: Bool = false,
+        preferSmoothApply: Bool = false,
+        activeSpaces: ActiveSpaceSnapshot? = nil
+    ) async -> WallpaperApplyMode {
+        await applyAllSpaces(
+            assignments: assignments.mapValues { .single($0) },
+            force: force,
+            preferSmoothApply: preferSmoothApply,
+            activeSpaces: activeSpaces
+        )
     }
 
     @MainActor
@@ -160,9 +183,17 @@ struct WallpaperApplier: WallpaperApplying, Sendable {
         self.clearCache = clearCache
     }
 
+    private enum SerializedApplyStep: Sendable {
+        case updated
+        case alreadyInSync
+        case smoothApplyEligible
+    }
+
     func applyAllSpaces(
         assignments: [String: DisplayWallpaperAssignment],
-        force: Bool
+        force: Bool,
+        preferSmoothApply: Bool = false,
+        activeSpaces: ActiveSpaceSnapshot? = nil
     ) async -> WallpaperApplyMode {
         guard !assignments.isEmpty else { return .alreadyInSync }
 
@@ -171,17 +202,36 @@ struct WallpaperApplier: WallpaperApplying, Sendable {
         let clearCacheFn = clearCache ?? Self.clearWallpaperAgentCache
         let restartAgentFn = restartAgent ?? Self.restartWallpaperAgent
 
-        let storeResult: Result<IndexPlistApplyOutcome, Error>
+        let storeResult: Result<SerializedApplyStep, Error>
         do {
             storeResult = try await serializer.run {
                 await Task.detached(priority: .userInitiated) {
                     do {
-                        let outcome = try store.apply(assignments: assignments, force: force)
+                        if !force && preferSmoothApply {
+                            switch try store.inspectSyncState(
+                                assignments: assignments,
+                                activeSpaces: activeSpaces
+                            ) {
+                            case .alreadyInSync:
+                                return .success(.alreadyInSync)
+                            case .smoothApplyEligible:
+                                return .success(.smoothApplyEligible)
+                            case .requiresIndexUpdate:
+                                break
+                            }
+                        }
+
+                        let outcome = try store.apply(
+                            assignments: assignments,
+                            force: force,
+                            activeSpaces: activeSpaces
+                        )
                         if outcome == .updated {
                             clearCacheFn(cacheDir)
                             await restartAgentFn()
+                            return .success(.updated)
                         }
-                        return .success(outcome)
+                        return .success(.alreadyInSync)
                     } catch {
                         return .failure(error)
                     }
@@ -199,6 +249,17 @@ struct WallpaperApplier: WallpaperApplying, Sendable {
         case .success(.alreadyInSync):
             _ = await catchUpActiveSpace(assignments: assignments, force: force)
             return .alreadyInSync
+        case .success(.smoothApplyEligible):
+            let failedDisplayUUIDs = await applySmoothActiveSpace(assignments: assignments)
+            if failedDisplayUUIDs.isEmpty {
+                return .alreadyInSync
+            }
+            return await applyAllSpaces(
+                assignments: assignments,
+                force: false,
+                preferSmoothApply: false,
+                activeSpaces: activeSpaces
+            )
         case let .failure(error):
             // Never fall back to NSWorkspace if creating the one-time backup failed,
             // since setDesktopImageURL still mutates the active Space in Index.plist.
@@ -212,6 +273,50 @@ struct WallpaperApplier: WallpaperApplying, Sendable {
                 failedDisplayUUIDs: failedDisplayUUIDs
             )
         }
+    }
+
+    @MainActor
+    private func applySmoothActiveSpace(
+        assignments: [String: DisplayWallpaperAssignment]
+    ) -> Set<String> {
+        let inspector = displayInspector ?? Self.defaultDisplayInspector
+        let matchedScreens = inspector.screens(for: Set(assignments.keys))
+        var failedDisplayUUIDs: Set<String> = []
+
+        for (uuid, assignment) in assignments {
+            guard let screen = matchedScreens[uuid] else { continue }
+            let currentURL = currentDesktopImageURL(for: screen)
+
+            switch assignment {
+            case let .single(targetURL):
+                let alreadyMatches = Self.urlMatchesAny(currentURL, in: [targetURL])
+                if !alreadyMatches {
+                    do {
+                        try applyToScreen(
+                            targetURL,
+                            screen: screen,
+                            forceReload: false,
+                            currentURLMatchesTarget: false
+                        )
+                    } catch {
+                        failedDisplayUUIDs.insert(uuid)
+                    }
+                }
+
+            case let .shuffle(urls, _):
+                guard let fallbackTarget = urls.first else { continue }
+                if !Self.urlMatchesAny(currentURL, in: urls) {
+                    try? applyToScreen(
+                        fallbackTarget,
+                        screen: screen,
+                        forceReload: false,
+                        currentURLMatchesTarget: false
+                    )
+                }
+            }
+        }
+
+        return failedDisplayUUIDs
     }
 
     @MainActor

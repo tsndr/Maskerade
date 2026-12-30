@@ -491,6 +491,120 @@ final class WallpaperApplierTests: XCTestCase {
         XCTAssertEqual(order.withLock { $0 }, [1, 3, 4])
     }
 
+    @MainActor
+    func testPreferSmoothApplyUpdatesOutOfSyncSingleDisplayWithoutRestartingAgent() async throws {
+        guard let screen = NSScreen.screens.first else {
+            throw XCTSkip("No NSScreen available in test environment")
+        }
+
+        let builtInURL = tempDir.appendingPathComponent("builtin.png")
+        let externalURL = tempDir.appendingPathComponent("external.png")
+        let systemDefaultURL = tempDir.appendingPathComponent("system.heic")
+        try Data("a".utf8).write(to: builtInURL)
+        try Data("b".utf8).write(to: externalURL)
+
+        try writeFixturePlist(initialURL: systemDefaultURL, displayUUIDs: ["UUID-BUILTIN"])
+
+        let clearedCount = OSAllocatedUnfairLock(initialState: 0)
+        let restartCount = OSAllocatedUnfairLock(initialState: 0)
+        let recorder = DesktopApplyRecorder()
+        let inspector = MockDisplayInspector(screensByUUID: [
+            "UUID-BUILTIN": screen,
+            "UUID-EXTERNAL": screen,
+        ])
+
+        let store = IndexPlistStore(plistURL: plistURL)
+        // Initial setup creates backup and syncs UUID-BUILTIN.
+        XCTAssertEqual(try store.apply(assignments: ["UUID-BUILTIN": builtInURL], force: false), .updated)
+
+        var currentURLByCall = [builtInURL, systemDefaultURL]
+        let applier = WallpaperApplier(
+            indexPlistStore: store,
+            wallpaperCacheDirectory: cacheDir,
+            displayInspector: inspector,
+            desktopImageURLForScreen: { _ in
+                currentURLByCall.isEmpty ? systemDefaultURL : currentURLByCall.removeFirst()
+            },
+            setDesktopImage: { url, _, _ in
+                recorder.appliedURLs.append(url)
+            },
+            restartAgent: {
+                restartCount.withLock { $0 += 1 }
+            },
+            clearCache: { _ in
+                clearedCount.withLock { $0 += 1 }
+            }
+        )
+
+        // Connecting a new single-image display with preferSmoothApply updates via NSWorkspace
+        // without clearing WallpaperAgent cache or restarting WallpaperAgent.
+        let mode = await applier.applyAllSpaces(
+            assignments: [
+                "UUID-BUILTIN": .single(builtInURL),
+                "UUID-EXTERNAL": .single(externalURL),
+            ],
+            force: false,
+            preferSmoothApply: true,
+            activeSpaces: nil
+        )
+
+        XCTAssertEqual(mode, .alreadyInSync)
+        XCTAssertEqual(clearedCount.withLock { $0 }, 0)
+        XCTAssertEqual(restartCount.withLock { $0 }, 0)
+        XCTAssertTrue(recorder.appliedURLs.contains(externalURL))
+    }
+
+    @MainActor
+    func testPreferSmoothApplyFallsBackToIndexUpdateWhenSmoothApplyFails() async throws {
+        guard let screen = NSScreen.screens.first else {
+            throw XCTSkip("No NSScreen available in test environment")
+        }
+
+        let builtInURL = tempDir.appendingPathComponent("builtin.png")
+        let externalURL = tempDir.appendingPathComponent("external.png")
+        let systemDefaultURL = tempDir.appendingPathComponent("system.heic")
+        try Data("a".utf8).write(to: builtInURL)
+        try Data("b".utf8).write(to: externalURL)
+
+        try writeFixturePlist(initialURL: systemDefaultURL, displayUUIDs: ["UUID-BUILTIN"])
+        let store = IndexPlistStore(plistURL: plistURL)
+        XCTAssertEqual(try store.apply(assignments: ["UUID-BUILTIN": builtInURL], force: false), .updated)
+
+        struct SimulatedDesktopError: Error {}
+
+        let restartCount = OSAllocatedUnfairLock(initialState: 0)
+        let inspector = MockDisplayInspector(screensByUUID: [
+            "UUID-BUILTIN": screen,
+            "UUID-EXTERNAL": screen,
+        ])
+        let applier = WallpaperApplier(
+            indexPlistStore: store,
+            wallpaperCacheDirectory: cacheDir,
+            displayInspector: inspector,
+            desktopImageURLForScreen: { _ in systemDefaultURL },
+            setDesktopImage: { _, _, _ in
+                throw SimulatedDesktopError()
+            },
+            restartAgent: {
+                restartCount.withLock { $0 += 1 }
+            },
+            clearCache: { _ in }
+        )
+
+        let mode = await applier.applyAllSpaces(
+            assignments: [
+                "UUID-BUILTIN": .single(builtInURL),
+                "UUID-EXTERNAL": .single(externalURL),
+            ],
+            force: false,
+            preferSmoothApply: true,
+            activeSpaces: nil
+        )
+
+        XCTAssertEqual(mode, .indexPlistUpdated)
+        XCTAssertEqual(restartCount.withLock { $0 }, 1)
+    }
+
     // MARK: - Helpers
 
     private actor AsyncGate {

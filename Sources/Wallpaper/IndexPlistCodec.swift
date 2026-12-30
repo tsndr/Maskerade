@@ -164,15 +164,32 @@ enum IndexPlistCodec {
 
     static func isInSync(
         root: NSDictionary,
-        normalizedAssignments: [String: DisplayWallpaperAssignment]
+        normalizedAssignments: [String: DisplayWallpaperAssignment],
+        activeSpaces: ActiveSpaceSnapshot? = nil
     ) throws -> Bool {
         guard !normalizedAssignments.isEmpty else { return true }
+        let outOfSync = try outOfSyncDisplayUUIDs(
+            root: root,
+            normalizedAssignments: normalizedAssignments,
+            activeSpaces: activeSpaces
+        )
+        return outOfSync.isEmpty && isAllSpacesDemoted(root: root)
+    }
+
+    static func outOfSyncDisplayUUIDs(
+        root: NSDictionary,
+        normalizedAssignments: [String: DisplayWallpaperAssignment],
+        activeSpaces: ActiveSpaceSnapshot? = nil
+    ) throws -> Set<String> {
+        guard !normalizedAssignments.isEmpty else { return [] }
 
         guard let displaysDict = root["Displays"] as? NSDictionary,
               let spacesDict = root["Spaces"] as? NSDictionary
         else {
             throw IndexPlistStoreError.invalidSchema("Missing top-level Displays or Spaces dictionary")
         }
+
+        var outOfSync: Set<String> = []
 
         for (uuid, targetAssignment) in normalizedAssignments {
             var matcher = TargetMatcher(assignment: targetAssignment)
@@ -181,17 +198,29 @@ enum IndexPlistCodec {
                   let displayExtracted = extractDesktopState(from: displayEntry),
                   matcher.matches(displayExtracted)
             else {
-                return false
+                outOfSync.insert(uuid)
+                continue
             }
 
-            for spaceValue in spacesDict.allValues {
+            let relevantSpaceKeys = activeSpaces?.relevantSpaceUUIDs(for: uuid)
+            var displayInSync = true
+
+            for (rawSpaceKey, spaceValue) in spacesDict {
+                if let relevantSpaceKeys {
+                    guard let spaceKey = rawSpaceKey as? String,
+                          relevantSpaceKeys.contains(spaceKey)
+                    else {
+                        continue
+                    }
+                }
                 guard let space = spaceValue as? NSDictionary else { continue }
                 guard let spaceDisplays = space["Displays"] as? NSDictionary,
                       let spaceDisplayEntry = spaceDisplays[uuid] as? NSDictionary,
                       let spaceExtracted = extractDesktopState(from: spaceDisplayEntry),
                       matcher.matches(spaceExtracted)
                 else {
-                    return false
+                    displayInSync = false
+                    break
                 }
 
                 if spaceDisplays.count == 1,
@@ -201,22 +230,27 @@ enum IndexPlistCodec {
                     guard let defaultExtracted = extractDesktopState(from: defaultEntry),
                           matcher.matches(defaultExtracted)
                     else {
-                        return false
+                        displayInSync = false
+                        break
                     }
                 }
             }
-        }
 
-        if let allSpacesEntry = root["AllSpacesAndDisplays"] as? NSDictionary {
-            if (allSpacesEntry["Type"] as? String) != "idle"
-                || allSpacesEntry["Desktop"] != nil
-                || allSpacesEntry["Linked"] != nil
-            {
-                return false
+            if !displayInSync {
+                outOfSync.insert(uuid)
             }
         }
 
-        return true
+        return outOfSync
+    }
+
+    static func isAllSpacesDemoted(root: NSDictionary) -> Bool {
+        guard let allSpacesEntry = root["AllSpacesAndDisplays"] as? NSDictionary else {
+            return true
+        }
+        return (allSpacesEntry["Type"] as? String) == "idle"
+            && allSpacesEntry["Desktop"] == nil
+            && allSpacesEntry["Linked"] == nil
     }
 
     static func apply(

@@ -6,12 +6,17 @@ protocol DisplayInspecting: Sendable {
     func connectedDisplays() -> [DisplayProfile]
     func screen(for uuid: String) -> NSScreen?
     func screens(for uuids: Set<String>) -> [String: NSScreen]
+    func activeSpaces(for displays: [DisplayProfile]) -> ActiveSpaceSnapshot?
     var isMenuBarAutoHiddenOnDesktop: Bool { get }
     var screensHaveSeparateSpaces: Bool { get }
 }
 
 extension DisplayInspecting {
     var screensHaveSeparateSpaces: Bool { true }
+
+    func activeSpaces(for displays: [DisplayProfile]) -> ActiveSpaceSnapshot? {
+        nil
+    }
 
     func screens(for uuids: Set<String>) -> [String: NSScreen] {
         var matched: [String: NSScreen] = [:]
@@ -43,6 +48,14 @@ struct DisplayInspector: DisplayInspecting {
 
     var screensHaveSeparateSpaces: Bool {
         NSScreen.screensHaveSeparateSpaces
+    }
+
+    func activeSpaces(for displays: [DisplayProfile]) -> ActiveSpaceSnapshot? {
+        let primaryUUID = displays.first(where: \.isPrimary)?.uuid ?? displays.first?.uuid
+        return ActiveSpaceSnapshot.current(
+            primaryDisplayUUID: primaryUUID,
+            screensHaveSeparateSpaces: screensHaveSeparateSpaces
+        )
     }
 
     func connectedDisplays() -> [DisplayProfile] {
