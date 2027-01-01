@@ -22,6 +22,57 @@ final class UpdateManifestTests: XCTestCase {
         XCTAssertLessThan(SemanticVersion(major: 1, minor: 9, patch: 9), SemanticVersion(major: 2, minor: 0, patch: 0))
     }
 
+    func testAppVersionInfoDisplayVersion() throws {
+        let placeholder = AppVersionInfo(version: SemanticVersion(major: 0, minor: 0, patch: 0), build: 1)
+        XCTAssertNil(placeholder.displayVersion)
+
+        let release = AppVersionInfo(version: SemanticVersion(major: 1, minor: 4, patch: 5), build: 42)
+        XCTAssertEqual(release.displayVersion, "v1.4.5")
+
+        // Local dev and `make install` builds use placeholder 0.0.0.
+        XCTAssertNil(AppVersionInfo.displayVersion(from: .main))
+
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("version-bundle-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+
+        func makeBundle(name: String, shortVersion: String?, build: String?) throws -> Bundle {
+            let bundleURL = root.appendingPathComponent("\(name).bundle", isDirectory: true)
+            let contentsURL = bundleURL.appendingPathComponent("Contents", isDirectory: true)
+            try fm.createDirectory(at: contentsURL, withIntermediateDirectories: true)
+            var plist: [String: Any] = [
+                "CFBundleIdentifier": "dev.tsndr.maskerade.test.\(name)",
+                "CFBundleInfoDictionaryVersion": "6.0",
+            ]
+            if let shortVersion {
+                plist["CFBundleShortVersionString"] = shortVersion
+            }
+            if let build {
+                plist["CFBundleVersion"] = build
+            }
+            let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+            try data.write(to: contentsURL.appendingPathComponent("Info.plist"))
+            return try XCTUnwrap(Bundle(url: bundleURL))
+        }
+
+        XCTAssertEqual(
+            AppVersionInfo.displayVersion(from: try makeBundle(name: "release", shortVersion: "1.4.6", build: "12")),
+            "v1.4.6"
+        )
+        XCTAssertNil(
+            AppVersionInfo.displayVersion(from: try makeBundle(name: "placeholder", shortVersion: "0.0.0", build: "1"))
+        )
+        XCTAssertNil(
+            AppVersionInfo.displayVersion(from: try makeBundle(name: "invalidVersion", shortVersion: "v1.4.6", build: "12"))
+        )
+        XCTAssertNil(
+            AppVersionInfo.displayVersion(from: try makeBundle(name: "invalidBuild", shortVersion: "1.4.6", build: "0"))
+        )
+        XCTAssertNil(
+            AppVersionInfo.displayVersion(from: try makeBundle(name: "missing", shortVersion: nil, build: nil))
+        )
+    }
+
     func testSystemVersionParsingAndComparison() {
         XCTAssertEqual(SystemVersion(raw: "26.0"), SystemVersion(major: 26, minor: 0, patch: 0))
         XCTAssertEqual(SystemVersion(raw: "26.1.2"), SystemVersion(major: 26, minor: 1, patch: 2))

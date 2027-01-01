@@ -4,6 +4,7 @@ import SwiftUI
 struct MenuBarView: View {
     var coordinator: WallpaperCoordinator
     var updateManager: UpdateManager
+    var versionLabel: String? = AppVersionInfo.displayVersion()
     var dismissAction: @MainActor () -> Void = {}
     var quitAction: @MainActor () -> Void = { NSApp.terminate(nil) }
 
@@ -24,7 +25,11 @@ struct MenuBarView: View {
 
             Divider()
 
-            MenuBarFooterSection(coordinator: coordinator, quitAction: quitAction)
+            MenuBarFooterSection(
+                coordinator: coordinator,
+                versionLabel: versionLabel,
+                quitAction: quitAction
+            )
         }
         .padding(14)
         .frame(width: 304)

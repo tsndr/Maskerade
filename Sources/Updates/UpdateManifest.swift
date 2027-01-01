@@ -99,6 +99,10 @@ struct AppVersionInfo: Equatable, Hashable, Sendable {
         version == SemanticVersion(major: 0, minor: 0, patch: 0)
     }
 
+    var displayVersion: String? {
+        isPlaceholder ? nil : "v\(version.description)"
+    }
+
     static func current(from bundle: Bundle = .main) -> AppVersionInfo? {
         guard let versionString = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
               let version = SemanticVersion(strict: versionString),
@@ -109,6 +113,10 @@ struct AppVersionInfo: Equatable, Hashable, Sendable {
             return nil
         }
         return AppVersionInfo(version: version, build: build)
+    }
+
+    static func displayVersion(from bundle: Bundle = .main) -> String? {
+        current(from: bundle)?.displayVersion
     }
 }
 

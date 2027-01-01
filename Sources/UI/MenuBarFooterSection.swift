@@ -2,6 +2,7 @@ import SwiftUI
 
 struct MenuBarFooterSection: View {
     @Bindable var coordinator: WallpaperCoordinator
+    var versionLabel: String? = AppVersionInfo.displayVersion()
     let quitAction: @MainActor () -> Void
 
     var body: some View {
@@ -46,16 +47,33 @@ struct MenuBarFooterSection: View {
                     }
                 }
 
-                Spacer()
+                Spacer(minLength: 4)
 
-                Button("Quit") {
-                    quitAction()
+                HStack(alignment: .bottom, spacing: 8) {
+                    if let versionLabel, !versionLabel.isEmpty {
+                        Text(versionLabel)
+                            .font(.system(size: 9))
+                            .foregroundStyle(.tertiary)
+                            .monospacedDigit()
+                            .lineLimit(1)
+                            .fixedSize()
+                            .accessibilityLabel(Self.versionAccessibilityLabel(for: versionLabel))
+                    }
+
+                    Button("Quit") {
+                        quitAction()
+                    }
+                    .controlSize(.small)
+                    .keyboardShortcut("q", modifiers: .command)
                 }
-                .controlSize(.small)
-                .keyboardShortcut("q", modifiers: .command)
             }
             .padding(.top, 2)
         }
+    }
+
+    private static func versionAccessibilityLabel(for label: String) -> String {
+        let normalized = label.hasPrefix("v") ? String(label.dropFirst()) : label
+        return "Version \(normalized)"
     }
 }
 
