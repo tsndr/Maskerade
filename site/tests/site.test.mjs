@@ -1497,6 +1497,29 @@ test("site static security, integrity, and accessibility checks", () => {
   assert.doesNotMatch(html, /sim-maskerade-slot|sim-status-wifi|footer-sep/, "Unused HTML classes remain");
   assert.doesNotMatch(html, /\u2014/, "Em dash found in site/index.html");
 
+  // Header and hero download buttons scroll to #install; only the Install section button has data-download-link.
+  const headerHtml = html.match(/<header\b[^>]*>[\s\S]*?<\/header>/i)?.[0] ?? "";
+  const heroCtaHtml = html.match(/<div class="hero-cta">[\s\S]*?<\/div>/i)?.[0] ?? "";
+  const installSectionHtml = html.match(/<section id="install"[\s\S]*?<\/section>/i)?.[0] ?? "";
+  assert.match(
+    headerHtml,
+    /<a\s+class="btn btn-primary btn-sm"\s+href="#install">[\s\S]*?Download[\s\S]*?<\/a>/,
+    "Header Download button should scroll to #install",
+  );
+  assert.doesNotMatch(headerHtml, /\bdata-download-link\b/, "Header Download button must not be rewritten by release resolver");
+  assert.match(
+    heroCtaHtml,
+    /<a\s+class="btn btn-primary btn-lg"\s+href="#install">[\s\S]*?Download for macOS[\s\S]*?<\/a>/,
+    "Hero Download button should scroll to #install",
+  );
+  assert.doesNotMatch(heroCtaHtml, /\bdata-download-link\b/, "Hero Download button must not be rewritten by release resolver");
+  assert.match(installSectionHtml, /\bdata-download-link\b/, "Install section Download button should keep data-download-link");
+  assert.equal(
+    [...html.matchAll(/\bdata-download-link\b/g)].length,
+    1,
+    "Only the Install section download button should carry data-download-link",
+  );
+
   const css = fs.readFileSync(path.join(SITE_DIR, "styles.css"), "utf8");
   assert.doesNotMatch(css, /feTurbulence/, "Expensive SVG feTurbulence filter should be removed");
   assert.doesNotMatch(css, /filter:\s*blur\(56px\)/, "Expensive hero blur filter should be removed");
