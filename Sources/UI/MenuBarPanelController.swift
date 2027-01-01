@@ -10,7 +10,7 @@ final class MenuBarPanelController: NSObject {
         static let buttonHighlight = "buttonHighlight"
     }
 
-    private static let panelCornerRadius: CGFloat = 16
+    static let panelCornerRadius: CGFloat = 16
     private static let minimumPanelWidth: CGFloat = 304
 
     private let coordinator: WallpaperCoordinator
@@ -27,6 +27,10 @@ final class MenuBarPanelController: NSObject {
 
     var isPanelOpen: Bool {
         panel.isVisible
+    }
+
+    var panelWindow: NSPanel {
+        panel
     }
 
     init(coordinator: WallpaperCoordinator, updateManager: UpdateManager) {
@@ -149,12 +153,21 @@ final class MenuBarPanelController: NSObject {
             self?.handleEscapeKey()
         }
 
-        let glassView = NSGlassEffectView(frame: panel.contentRect(forFrameRect: panel.frame))
+        // Clip the borderless panel's content layer to the glass radius so NSGlassEffectView's
+        // rectangular backdrop does not draw a square shadow rim when the panel is key.
+        let containerView = RoundedPanelContainerView(
+            frame: panel.contentRect(forFrameRect: panel.frame),
+            cornerRadius: Self.panelCornerRadius
+        )
+        containerView.autoresizingMask = [.width, .height]
+
+        let glassView = NSGlassEffectView(frame: containerView.bounds)
         glassView.style = .regular
         glassView.cornerRadius = Self.panelCornerRadius
         glassView.autoresizingMask = [.width, .height]
         glassView.contentView = hostingView
-        panel.contentView = glassView
+        containerView.addSubview(glassView)
+        panel.contentView = containerView
 
         hostingView.onIntrinsicContentSizeInvalidated = { [weak self] in
             self?.schedulePanelResize()
@@ -485,6 +498,36 @@ private final class MenuBarPanel: NSPanel {
 
     override func cancelOperation(_ sender: Any?) {
         onEscape?()
+    }
+}
+
+@MainActor
+private final class RoundedPanelContainerView: NSView {
+    private let cornerRadius: CGFloat
+
+    init(frame: NSRect, cornerRadius: CGFloat) {
+        self.cornerRadius = cornerRadius
+        super.init(frame: frame)
+        wantsLayer = true
+        applyCornerMask()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    override var wantsUpdateLayer: Bool { true }
+
+    override func updateLayer() {
+        super.updateLayer()
+        applyCornerMask()
+    }
+
+    private func applyCornerMask() {
+        layer?.cornerRadius = cornerRadius
+        layer?.cornerCurve = .continuous
+        layer?.masksToBounds = true
     }
 }
 
