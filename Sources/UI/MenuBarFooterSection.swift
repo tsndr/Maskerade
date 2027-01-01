@@ -34,8 +34,10 @@ struct MenuBarFooterSection: View {
                     .disabled(!coordinator.hasAnyWallpaper || coordinator.isSyncing)
 
                     if coordinator.canReset {
-                        Button("Reset") {
+                        Button {
                             coordinator.resetWallpapers()
+                        } label: {
+                            Label("Reset", systemImage: "arrow.uturn.backward")
                         }
                         .controlSize(.small)
                         .disabled(coordinator.isSyncing)
@@ -60,8 +62,10 @@ struct MenuBarFooterSection: View {
                             .accessibilityLabel(Self.versionAccessibilityLabel(for: versionLabel))
                     }
 
-                    Button("Quit") {
+                    Button {
                         quitAction()
+                    } label: {
+                        Label("Quit", systemImage: "power")
                     }
                     .controlSize(.small)
                     .keyboardShortcut("q", modifiers: .command)
